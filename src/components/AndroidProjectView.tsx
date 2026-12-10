@@ -280,8 +280,9 @@ git push -u origin main`;
                 <ol className="list-decimal list-inside text-xs text-slate-300 mt-2 space-y-1 leading-relaxed">
                   <li>Когда сборка завершится зелёной галочкой ✅, кликните на неё.</li>
                   <li>Прокрутите вниз до блока <strong>«Artifacts»</strong>.</li>
-                  <li><strong>kw1281-vento-debug-apk</strong> — архив с готовым <strong>app-debug.apk</strong> для телефона/магнитолы.</li>
-                  <li><strong>esp32-s3-supermini-kkl-bin</strong> — готовые файлы <strong>.bin</strong> (включая единый <code>.merged.bin</code>) для прошивки ESP32-S3 SuperMini.</li>
+                  <li><strong>vento-kw1281-debug.apk</strong> — прямая ссылка на установочный APK для телефона/магнитолы.</li>
+                  <li><strong>esp32_kkl_wifi_bridge.ino.merged.bin</strong> — прямой единый файл прошивки для SuperMini (адрес <code>0x0</code>).</li>
+                  <li><strong>esp32-s3-supermini-kkl-bin</strong> — архив со всеми раздельными <code>.bin</code> и <code>FLASH_INFO.txt</code>.</li>
                 </ol>
               </div>
               <div className="mt-3 pt-3 border-t border-slate-800/80 text-[11px] text-blue-300">
@@ -396,9 +397,9 @@ git push -u origin main`;
                 </p>
               </div>
               <div className="bg-slate-950 p-2.5 rounded-lg border border-slate-800">
-                <strong className="text-slate-100 block mb-1">3. Два артефакта в релизе</strong>
+                <strong className="text-slate-100 block mb-1">3. Прямые ссылки в Artifacts</strong>
                 <p className="text-slate-400 text-[11px]">
-                  Выгружает <code>kw1281-vento-debug-apk</code> и <code>esp32-s3-supermini-kkl-bin</code> (включая единый <code>.merged.bin</code> и <code>FLASH_INFO.txt</code>).
+                  Выгружает готовые <code>vento-kw1281-debug.apk</code>, <code>.merged.bin</code> (без распаковки) и архив <code>esp32-s3-supermini-kkl-bin</code>.
                 </p>
               </div>
             </div>

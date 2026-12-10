@@ -28,6 +28,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: Build Debug APK
@@ -35,10 +38,10 @@ jobs:
 
     steps:
       - name: 1. Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: 2. Set up Java JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           java-version: '17'
           distribution: 'temurin'
@@ -61,20 +64,24 @@ jobs:
           echo "d56f5187479edd34eabfb83902802b63065e7a56" >> "$ANDROID_HOME/licenses/android-sdk-license" || true
           echo "84831b9409646a918e30573bab4c9c91346d8abd" > "$ANDROID_HOME/licenses/android-sdk-preview-license" || true
 
+          mkdir -p "$GITHUB_WORKSPACE/apk-out"
+
           if [ -f "android/build.gradle.kts" ]; then
-            cd android
+            (cd android && gradle assembleDebug --stacktrace --no-daemon)
+            cp android/app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/apk-out/vento-kw1281-debug.apk"
+          else
+            gradle assembleDebug --stacktrace --no-daemon
+            cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/apk-out/vento-kw1281-debug.apk"
           fi
 
-          echo "Compiling Debug APK..."
-          gradle assembleDebug --stacktrace --no-daemon
+          ls -lh "$GITHUB_WORKSPACE/apk-out/vento-kw1281-debug.apk"
 
-      - name: 5. Upload Debug APK Artifact
-        uses: actions/upload-artifact@v4
+      - name: 5. Upload Debug APK (Direct .apk)
+        uses: actions/upload-artifact@v7
         with:
-          name: kw1281-vento-debug-apk
-          path: |
-            android/app/build/outputs/apk/debug/app-debug.apk
-            app/build/outputs/apk/debug/app-debug.apk
+          name: vento-kw1281-debug.apk
+          path: apk-out/vento-kw1281-debug.apk
+          archive: false
           if-no-files-found: error
           retention-days: 14
 
@@ -84,18 +91,18 @@ jobs:
 
     steps:
       - name: 1. Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: 2. Install Arduino CLI
         uses: arduino/setup-arduino-cli@v2
 
-      - name: 3. Install ESP32 Arduino Core
+      - name: 3. Install ESP32 Arduino Core & esptool
         run: |
           arduino-cli config init --overwrite || true
           arduino-cli config set board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
           arduino-cli core install esp32:esp32
-          python3 -m pip install --break-system-packages pyserial || true
+          python3 -m pip install --break-system-packages pyserial esptool || true
 
       - name: 4. Compile ESP32-S3 SuperMini Firmware (.bin)
         run: |
@@ -110,6 +117,16 @@ jobs:
           # USBMode=hwcdc (Hardware CDC and JTAG), CDCOnBoot=default (Disabled),
           # FlashSize=4M (4MB), PSRAM=disabled
           arduino-cli compile --fqbn "esp32:esp32:esp32s3:USBMode=hwcdc,CDCOnBoot=default,FlashSize=4M,PSRAM=disabled" --output-dir esp32-s3-supermini-bin "$SKETCH_DIR"
+
+          if [ ! -f "esp32-s3-supermini-bin/esp32_kkl_wifi_bridge.ino.merged.bin" ]; then
+            BOOT_APP0=$(find "$HOME/.arduino15" -name "boot_app0.bin" | head -n 1 || true)
+            PARTS="0x0 esp32-s3-supermini-bin/esp32_kkl_wifi_bridge.ino.bootloader.bin 0x8000 esp32-s3-supermini-bin/esp32_kkl_wifi_bridge.ino.partitions.bin"
+            if [ -n "$BOOT_APP0" ] && [ -f "$BOOT_APP0" ]; then
+              PARTS="$PARTS 0xe000 $BOOT_APP0"
+            fi
+            PARTS="$PARTS 0x10000 esp32-s3-supermini-bin/esp32_kkl_wifi_bridge.ino.bin"
+            python3 -m esptool --chip esp32s3 merge-bin -o esp32-s3-supermini-bin/esp32_kkl_wifi_bridge.ino.merged.bin --flash-mode dio --flash-freq 80m --flash-size 4MB $PARTS || python3 -m esptool --chip esp32s3 merge_bin -o esp32-s3-supermini-bin/esp32_kkl_wifi_bridge.ino.merged.bin --flash_mode dio --flash_freq 80m --flash_size 4MB $PARTS
+          fi
 
           cat > esp32-s3-supermini-bin/FLASH_INFO.txt << 'EOF'
           ESP32-S3 SuperMini — VENTO-KKL-WIFI Firmware (.bin)
@@ -129,11 +146,21 @@ jobs:
 
           ls -lh esp32-s3-supermini-bin
 
-      - name: 5. Upload ESP32-S3 .bin Artifacts
-        uses: actions/upload-artifact@v4
+      - name: 5. Upload ESP32-S3 Merged Firmware (.bin Direct)
+        uses: actions/upload-artifact@v7
+        with:
+          name: esp32_kkl_wifi_bridge.ino.merged.bin
+          path: esp32-s3-supermini-bin/esp32_kkl_wifi_bridge.ino.merged.bin
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 6. Upload All ESP32-S3 .bin Files (Archive)
+        uses: actions/upload-artifact@v7
         with:
           name: esp32-s3-supermini-kkl-bin
-          path: esp32-s3-supermini-bin/*
+          path: esp32-s3-supermini-bin/
+          archive: true
           if-no-files-found: error
           retention-days: 14
 `
@@ -7278,8 +7305,9 @@ void loop() {
 4. **Скачивание готовых файлов**:
    - Через 1–2 минуты сборка завершится с зелёной отметкой ✅.
    - Нажмите на название завершённого запуска во вкладке Actions и прокрутите вниз к блоку **Artifacts**:
-     - **\`kw1281-vento-debug-apk\`** — архив с готовым \`app-debug.apk\` для телефона / 7" магнитолы.
-     - **\`esp32-s3-supermini-kkl-bin\`** — готовые бинарники прошивки для ESP32-S3 SuperMini (\`esp32_kkl_wifi_bridge.ino.merged.bin\`, \`*.ino.bin\`, \`*.bootloader.bin\`, \`*.partitions.bin\`).
+     - **\`vento-kw1281-debug.apk\`** — прямая ссылка на установочный \`.apk\` для телефона / 7" магнитолы.
+     - **\`esp32_kkl_wifi_bridge.ino.merged.bin\`** — прямая ссылка на единый \`.bin\` файл для прошивки ESP32-S3 SuperMini с адреса \`0x0\`.
+     - **\`esp32-s3-supermini-kkl-bin\`** — полный архив с раздельными файлами (\`bootloader.bin\`, \`partitions.bin\`, \`ino.bin\`, \`merged.bin\` и \`FLASH_INFO.txt\`).
 
 ## 📱 Подключение к автомобилю VW Vento 1995:
 1. Вставьте адаптер KKL USB FT232 в диагностический разъём автомобиля (OBD-II или переходник 2x2).
