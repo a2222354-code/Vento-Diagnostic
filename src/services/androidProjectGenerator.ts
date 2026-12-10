@@ -18,15 +18,15 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     path: '.github/workflows/build-apk.yml',
     filename: 'build-apk.yml',
     language: 'yaml',
-    description: 'GitHub Actions воркфлоу для автоматической сборки APK в облаке GitHub',
-    content: `name: Build Android APK (KW1281 Diag)
+    description: 'GitHub Actions воркфлоу для автоматической сборки APK и прошивки ESP32-S3 (.bin) в облаке GitHub',
+    content: `name: Build Android APK & ESP32-S3 Firmware (KW1281 Diag)
 
 on:
   push:
     branches: [ main, master ]
   pull_request:
     branches: [ main, master ]
-  workflow_dispatch: # Позволяет запускать сборку вручную кнопкой в GitHub UI
+  workflow_dispatch:
 
 jobs:
   build:
@@ -34,36 +34,107 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: 1. Клонирование репозитория
+      - name: 1. Checkout repository
         uses: actions/checkout@v4
 
-      - name: 2. Установка Java JDK 17
+      - name: 2. Set up Java JDK 17
         uses: actions/setup-java@v4
         with:
           java-version: '17'
-      - name: 3. Установка Gradle 8.4
+          distribution: 'temurin'
+
+      - name: 3. Download and Install Gradle 8.4
         run: |
           wget -q https://services.gradle.org/distributions/gradle-8.4-bin.zip
           unzip -q gradle-8.4-bin.zip
           echo "$GITHUB_WORKSPACE/gradle-8.4/bin" >> $GITHUB_PATH
 
-      - name: 4. Компиляция Debug APK
-        working-directory: android
+      - name: 4. Build Debug APK with Gradle
         run: |
           export PATH="$GITHUB_WORKSPACE/gradle-8.4/bin:$PATH"
           export ANDROID_HOME="/usr/local/lib/android/sdk"
           export ANDROID_SDK_ROOT="/usr/local/lib/android/sdk"
+
+          # Pre-accept Android SDK licenses
           mkdir -p "$ANDROID_HOME/licenses" || true
           echo "24333f8a63b6825ea9c5514f83c2829b004d1fee" > "$ANDROID_HOME/licenses/android-sdk-license" || true
           echo "d56f5187479edd34eabfb83902802b63065e7a56" >> "$ANDROID_HOME/licenses/android-sdk-license" || true
           echo "84831b9409646a918e30573bab4c9c91346d8abd" > "$ANDROID_HOME/licenses/android-sdk-preview-license" || true
+
+          if [ -f "android/build.gradle.kts" ]; then
+            cd android
+          fi
+
+          echo "Compiling Debug APK..."
           gradle assembleDebug --stacktrace --no-daemon
 
-      - name: 5. Выгрузка готового APK в артефакты
+      - name: 5. Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: kw1281-vento-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  build-esp32:
+    name: Build ESP32-S3 SuperMini (.bin)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 1. Checkout repository
+        uses: actions/checkout@v4
+
+      - name: 2. Install Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: 3. Install ESP32 Arduino Core
+        run: |
+          arduino-cli config init --overwrite || true
+          arduino-cli config set board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+          python3 -m pip install --break-system-packages pyserial || true
+
+      - name: 4. Compile ESP32-S3 SuperMini Firmware (.bin)
+        run: |
+          SKETCH_DIR="esp32/esp32_kkl_wifi_bridge"
+          if [ ! -d "$SKETCH_DIR" ] && [ -d "android/esp32/esp32_kkl_wifi_bridge" ]; then
+            SKETCH_DIR="android/esp32/esp32_kkl_wifi_bridge"
+          fi
+
+          mkdir -p esp32-s3-supermini-bin
+
+          # Настройки строго для ESP32-S3 SuperMini:
+          # USBMode=hwcdc (Hardware CDC and JTAG), CDCOnBoot=default (Disabled),
+          # FlashSize=4M (4MB), PSRAM=disabled
+          arduino-cli compile --fqbn "esp32:esp32:esp32s3:USBMode=hwcdc,CDCOnBoot=default,FlashSize=4M,PSRAM=disabled" --output-dir esp32-s3-supermini-bin "$SKETCH_DIR"
+
+          cat > esp32-s3-supermini-bin/FLASH_INFO.txt << 'EOF'
+          ESP32-S3 SuperMini — VENTO-KKL-WIFI Firmware (.bin)
+          =====================================================
+          1. Единый файл (ESP Web Tool / esptool на адрес 0x0):
+             esp32_kkl_wifi_bridge.ino.merged.bin  -> 0x0
+
+          2. Раздельные файлы (Flash Download Tool / esptool):
+             esp32_kkl_wifi_bridge.ino.bootloader.bin -> 0x0
+             esp32_kkl_wifi_bridge.ino.partitions.bin -> 0x8000
+             esp32_kkl_wifi_bridge.ino.bin            -> 0x10000
+
+          Перед прошивкой переведите SuperMini в режим загрузчика:
+          Зажмите BOOT -> нажмите RST -> отпустите BOOT.
+          После прошивки нажмите RST.
+          EOF
+
+          ls -lh esp32-s3-supermini-bin
+
+      - name: 5. Upload ESP32-S3 .bin Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32-s3-supermini-kkl-bin
+          path: esp32-s3-supermini-bin/*
+          if-no-files-found: error
           retention-days: 14
 `
   },
@@ -7172,6 +7243,7 @@ void loop() {
      - **Flash Mode**: \`QIO 80MHz\` (или \`DIO 80MHz\`)
      - **PSRAM**: **\`Disabled\`**
    - Нажмите **Upload**, после загрузки нажмите **\`RST\`** на плате.
+   - *Либо скачайте готовые \`.bin\` из GitHub Actions* (артефакт \`esp32-s3-supermini-kkl-bin\`: \`*.merged.bin\` по адресу \`0x0\` или раздельные \`bootloader\`/\`partitions\`/\`ino.bin\`).
 
 2. **Подключение USB KKL кабеля**:
    - На ESP32-S3 SuperMini контакты \`GPIO19\`/\`GPIO20\` выведены **только в порт USB-C**, а диод защиты не пропускает питание \`+5В\` с пина \`5V\` обратно в гнездо USB-C.
@@ -7189,11 +7261,11 @@ void loop() {
     path: 'README.md',
     filename: 'README.md',
     language: 'markdown',
-    description: 'Пошаговое руководство по автоматической сборке APK через GitHub Actions',
+    description: 'Пошаговое руководство по автоматической сборке APK и прошивки ESP32 (.bin) через GitHub Actions',
     content: `# VAG KW1281 Android Diagnostic App
 ### Для VW Vento 1995 1.8 ADZ / Mono-Motronic 1.2.3 (3A0 907 311)
 
-## 🚀 Как собрать APK на GitHub (в облаке без Android Studio):
+## 🚀 Как собрать APK и прошивку ESP32-S3 (.bin) на GitHub:
 1. **Создайте репозиторий на GitHub**:
    - Нажмите **New repository** (например, с именем \`kw1281-vento-android\`).
 2. **Загрузите файлы проекта**:
@@ -7201,13 +7273,13 @@ void loop() {
    - Загрузите все папки и файлы (включая папку \`.github/\`) в репозиторий через Git или кнопку **Add file -> Upload files**.
 3. **Автоматический запуск сборки**:
    - Перейдите во вкладку **Actions** в репозитории на GitHub.
-   - Воркфлоу **"Build Android APK (KW1281 Diag)"** запустится автоматически.
+   - Воркфлоу **"Build Android APK & ESP32-S3 Firmware (KW1281 Diag)"** запустится автоматически (соберёт одновременно и Android APK, и \`.bin\` для ESP32-S3 SuperMini).
    - Также вы можете в любой момент нажать кнопку **"Run workflow"** вручную.
-4. **Скачивание готового APK**:
+4. **Скачивание готовых файлов**:
    - Через 1–2 минуты сборка завершится с зелёной отметкой ✅.
-   - Нажмите на название завершённого запуска во вкладке Actions.
-   - В самом низу страницы в блоке **Artifacts** нажмите на **\`kw1281-vento-debug-apk\`**.
-   - Скачается архив с готовым \`app-debug.apk\`, который можно сразу скинуть на телефон (Ulefone Armor 21) и установить!
+   - Нажмите на название завершённого запуска во вкладке Actions и прокрутите вниз к блоку **Artifacts**:
+     - **\`kw1281-vento-debug-apk\`** — архив с готовым \`app-debug.apk\` для телефона / 7" магнитолы.
+     - **\`esp32-s3-supermini-kkl-bin\`** — готовые бинарники прошивки для ESP32-S3 SuperMini (\`esp32_kkl_wifi_bridge.ino.merged.bin\`, \`*.ino.bin\`, \`*.bootloader.bin\`, \`*.partitions.bin\`).
 
 ## 📱 Подключение к автомобилю VW Vento 1995:
 1. Вставьте адаптер KKL USB FT232 в диагностический разъём автомобиля (OBD-II или переходник 2x2).
@@ -9362,6 +9434,16 @@ void loop() {
    TCP сервер KWP1281 слушает порт 3333
    USB KKL подключён! VID=0x0403 PID=0x6001 (chip=1)
    \`\`\`
+
+### Альтернатива: готовые файлы \`.bin\` из GitHub Actions (без Arduino IDE)
+При загрузке проекта на GitHub воркфлоу \`.github/workflows/build-apk.yml\` автоматически компилирует готовый набор бинарных файлов в артефакт **\`esp32-s3-supermini-kkl-bin\`**:
+- **\`esp32_kkl_wifi_bridge.ino.merged.bin\`** — единый образ для прошивки по адресу **\`0x0\`** (через ESP Web Tool / браузер или \`esptool --chip esp32s3 write_flash 0x0 esp32_kkl_wifi_bridge.ino.merged.bin\`).
+- Либо три раздельных файла (для Espressif Flash Download Tool):
+  - \`esp32_kkl_wifi_bridge.ino.bootloader.bin\` → **\`0x0\`**
+  - \`esp32_kkl_wifi_bridge.ino.partitions.bin\` → **\`0x8000\`**
+  - \`esp32_kkl_wifi_bridge.ino.bin\` → **\`0x10000\`**
+
+Перед прошивкой \`.bin\` обязательно переведите плату в загрузчик (**\`BOOT\`** + **\`RST\`**), а после записи нажмите **\`RST\`**.
 
 ---
 

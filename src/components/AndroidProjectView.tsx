@@ -256,13 +256,12 @@ git push -u origin main`;
                 </h4>
                 <ol className="list-decimal list-inside text-xs text-slate-300 mt-2 space-y-1 leading-relaxed">
                   <li>Откройте вкладку <strong>«Actions»</strong> вверху вашего репозитория.</li>
-                  <li>Вы увидите воркфлоу <strong>«Build Android APK (KW1281 Diag)»</strong>.</li>
-                  <li>Он запускается сам при каждом <code>git push</code>.</li>
+                  <li>Воркфлоу <strong>«Build Android APK &amp; ESP32-S3 Firmware»</strong> запустится сам при <code>git push</code>.</li>
                   <li>Также можно нажать <em>Run workflow</em> для ручного запуска в любой момент.</li>
                 </ol>
               </div>
               <div className="mt-3 pt-3 border-t border-slate-800/80 text-[11px] text-slate-400">
-                Время сборки: ~90-120 секунд на сервере Ubuntu с JDK 17.
+                Параллельно собирает Android APK и прошивку <code>.bin</code> для ESP32-S3 SuperMini.
               </div>
             </div>
 
@@ -276,18 +275,17 @@ git push -u origin main`;
                   <Smartphone className="w-4 h-4 text-emerald-400" />
                 </div>
                 <h4 className="text-sm font-semibold text-slate-100">
-                  Скачивание APK прямо на телефон
+                  Скачивание APK и прошивки ESP32 (.bin)
                 </h4>
                 <ol className="list-decimal list-inside text-xs text-slate-300 mt-2 space-y-1 leading-relaxed">
                   <li>Когда сборка завершится зелёной галочкой ✅, кликните на неё.</li>
-                  <li>Прокрутите страницу в самый низ до блока <strong>«Artifacts»</strong>.</li>
-                  <li>Нажмите на <strong>kw1281-vento-debug-apk</strong>.</li>
-                  <li>Скачается ZIP-архив с файлом <strong>app-debug.apk</strong>.</li>
-                  <li>Откройте его на телефоне (Ulefone Armor 21) и нажмите «Установить»!</li>
+                  <li>Прокрутите вниз до блока <strong>«Artifacts»</strong>.</li>
+                  <li><strong>kw1281-vento-debug-apk</strong> — архив с готовым <strong>app-debug.apk</strong> для телефона/магнитолы.</li>
+                  <li><strong>esp32-s3-supermini-kkl-bin</strong> — готовые файлы <strong>.bin</strong> (включая единый <code>.merged.bin</code>) для прошивки ESP32-S3 SuperMini.</li>
                 </ol>
               </div>
               <div className="mt-3 pt-3 border-t border-slate-800/80 text-[11px] text-blue-300">
-                Готовое нативное приложение с USB OTG и 5-бод драйвером установлено на телефон!
+                APK и бинарники ESP32 собираются в облаке автоматически — без локальной Android Studio и Arduino IDE!
               </div>
             </div>
           </div>
@@ -386,21 +384,21 @@ git push -u origin main`;
             </h4>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 mt-2">
               <div className="bg-slate-950 p-2.5 rounded-lg border border-slate-800">
-                <strong className="text-slate-100 block mb-1">1. Виртуальная машина</strong>
+                <strong className="text-slate-100 block mb-1">1. Сборка Android APK</strong>
                 <p className="text-slate-400 text-[11px]">
-                  Запускает чистый контейнер Ubuntu Linux с установленным Android SDK и Java 17.
+                  На Ubuntu + JDK 17 запускает <code>gradle assembleDebug</code> и выгружает <code>app-debug.apk</code>.
                 </p>
               </div>
               <div className="bg-slate-950 p-2.5 rounded-lg border border-slate-800">
-                <strong className="text-slate-100 block mb-1">2. Компиляция Gradle</strong>
+                <strong className="text-slate-100 block mb-1">2. Сборка ESP32-S3 (.bin)</strong>
                 <p className="text-slate-400 text-[11px]">
-                  Выполняет команду <code>./gradlew assembleDebug</code>, собирая Kotlin код и драйвер FTDI.
+                  Через <code>arduino-cli</code> и ядро <code>esp32:esp32</code> компилирует скетч под параметры SuperMini (<code>4MB</code>, <code>hwcdc</code>, <code>CDCOnBoot=default</code>).
                 </p>
               </div>
               <div className="bg-slate-950 p-2.5 rounded-lg border border-slate-800">
-                <strong className="text-slate-100 block mb-1">3. Публикация APK</strong>
+                <strong className="text-slate-100 block mb-1">3. Два артефакта в релизе</strong>
                 <p className="text-slate-400 text-[11px]">
-                  Загружает скомпилированный <code>app-debug.apk</code> в защищённое хранилище GitHub Artifacts.
+                  Выгружает <code>kw1281-vento-debug-apk</code> и <code>esp32-s3-supermini-kkl-bin</code> (включая единый <code>.merged.bin</code> и <code>FLASH_INFO.txt</code>).
                 </p>
               </div>
             </div>

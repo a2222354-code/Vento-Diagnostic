@@ -25,6 +25,7 @@
      - **Flash Mode**: `QIO 80MHz` (или `DIO 80MHz`)
      - **PSRAM**: **`Disabled`**
    - Нажмите **Upload**, после загрузки нажмите **`RST`** на плате.
+   - *Либо скачайте готовые `.bin` из GitHub Actions* (артефакт `esp32-s3-supermini-kkl-bin`: `*.merged.bin` по адресу `0x0` или раздельные `bootloader`/`partitions`/`ino.bin`).
 
 2. **Подключение USB KKL кабеля**:
    - На ESP32-S3 SuperMini контакты `GPIO19`/`GPIO20` выведены **только в порт USB-C**, а диод защиты не пропускает питание `+5В` с пина `5V` обратно в гнездо USB-C.

@@ -98,6 +98,16 @@
    USB KKL подключён! VID=0x0403 PID=0x6001 (chip=1)
    ```
 
+### Альтернатива: готовые файлы `.bin` из GitHub Actions (без Arduino IDE)
+При загрузке проекта на GitHub воркфлоу `.github/workflows/build-apk.yml` автоматически компилирует готовый набор бинарных файлов в артефакт **`esp32-s3-supermini-kkl-bin`**:
+- **`esp32_kkl_wifi_bridge.ino.merged.bin`** — единый образ для прошивки по адресу **`0x0`** (через ESP Web Tool / браузер или `esptool --chip esp32s3 write_flash 0x0 esp32_kkl_wifi_bridge.ino.merged.bin`).
+- Либо три раздельных файла (для Espressif Flash Download Tool):
+  - `esp32_kkl_wifi_bridge.ino.bootloader.bin` → **`0x0`**
+  - `esp32_kkl_wifi_bridge.ino.partitions.bin` → **`0x8000`**
+  - `esp32_kkl_wifi_bridge.ino.bin` → **`0x10000`**
+
+Перед прошивкой `.bin` обязательно переведите плату в загрузчик (**`BOOT`** + **`RST`**), а после записи нажмите **`RST`**.
+
 ---
 
 ## 3. Необходимые компоненты для сборки
