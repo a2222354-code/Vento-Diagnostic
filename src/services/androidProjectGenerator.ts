@@ -6190,26 +6190,32 @@ kotlin.daemon.jvmargs=-Xmx2048m
     language: 'cpp',
     description: 'Прошивка ESP32-S3 (USB Host OTG -> Wi-Fi TCP мост для кабеля KKL FT232/CH340/CP2102)',
     content: `/*
- * VAG KWP1281 Wi-Fi <-> USB KKL Bridge для ESP32-S3 (Native USB Host OTG)
- * Совместим с Android-приложением "Vento Diagnostic" (VW Vento 1995 1.8 ADZ / Mono-Motronic 1.2.3)
+ * VAG KWP1281 Wi-Fi <-> USB KKL Bridge для ESP32-S3 SuperMini (Native USB Host OTG)
+ * Совместим с Android-приложением "Vento Diagnostic" (VW Vento 1995 1.8 ADZ / Mono-Motronic 1.2.3 + Immo)
  *
- * Аппаратная часть:
- *   Плата: ESP32-S3 (со встроенным USB OTG Host, например ESP32-S3-DevKitC-1 / N16R8)
- *   Кабель: KKL VAG-COM 409.1 USB (FTDI FT232RL/RQ, WCH CH340, Silicon Labs CP2102)
- *   Пины USB Host внутри ESP32-S3:
- *     - GPIO19 -> USB D- (Белый провод USB)
- *     - GPIO20 -> USB D+ (Зелёный провод USB)
- *     - 5V     -> USB VBUS +5V (Красный провод USB — обязателен для питания чипа FT232/CH340!)
- *     - GND    -> USB GND (Чёрный провод USB)
+ * Особенности платы ESP32-S3 SuperMini:
+ *   1. На плате ТОЛЬКО ОДИН разъём USB-C, подключённый напрямую к GPIO19 (D-) и GPIO20 (D+).
+ *      Пины GPIO19/GPIO20 НЕ выведены на боковые гребёнки платы!
+ *   2. Подключайте USB KKL кабель к порту USB-C платы через:
+ *      - USB-C OTG Y-кабель с дополнительным питанием +5В (без пайки), ЛИБО
+ *      - USB-C OTG переходник с подачей +5В от DC-DC (12В -> 5.0В) на VBUS кабеля и на пин 5V платы.
+ *      (Защитный диод на SuperMini не пускает ток с пина 5V обратно наружу на гнездо USB-C!)
+ *   3. Для ПОВТОРНОЙ прошивки зажмите кнопку BOOT, нажмите и отпустите RST, затем отпустите BOOT
+ *      (после старта USB Host порт USB-C переходит в режим хоста и COM-порт в ОС скрывается).
+ *   4. Отладочная консоль Serial выводится на пины UART0: TX = GPIO43, RX = GPIO44 (115200 бод).
  *
- * Настройки Arduino IDE (инструменты):
- *   Board: "ESP32S3 Dev Module"
- *   USB Mode: "Hardware CDC and JTAG" (чтобы порт USB-OTG был свободен для режима Host)
- *   USB CDC On Boot: "Disabled" (логи выводятся на порт UART0 / COM)
+ * Обязательные настройки в Arduino IDE (Tools / Инструменты) для ESP32-S3 SuperMini:
+ *   - Board:             "ESP32S3 Dev Module"
+ *   - USB Mode:          "Hardware CDC and JTAG"
+ *   - USB CDC On Boot:   "Disabled"  <-- КРИТИЧНО! Иначе USB Host не запустится
+ *   - Flash Size:        "4MB (32Mb)"
+ *   - Flash Mode:        "QIO 80MHz" (если не запускается на вашем экземпляре — выберите "DIO 80MHz")
+ *   - PSRAM:             "Disabled"  (защита от циклической перезагрузки на разных ревизиях SuperMini)
+ *   - Partition Scheme:  "Default 4MB with spiffs"
  *
- * Подключение со смартфона:
+ * Подключение со смартфона / 7" Android автомагнитолы:
  *   Wi-Fi сеть (Точка доступа ESP32): SSID = "VENTO-KKL-WIFI", Пароль = "ventokkl"
- *   TCP Адрес: 192.168.4.1, Порт: 3333
+ *   В приложении (шестерёнка вверху справа -> WI-FI ESP32): IP = 192.168.4.1, Порт = 3333
  */
 
 #include <WiFi.h>
@@ -6221,7 +6227,7 @@ static const char* AP_SSID = "VENTO-KKL-WIFI";
 static const char* AP_PASS = "ventokkl";
 static const uint16_t TCP_PORT = 3333;
 
-// При необходимости подключения к домашнему роутеру укажите данные ниже:
+// При необходимости подключения к внешнему роутеру укажите данные ниже:
 static const bool USE_STA_WIFI = false;
 static const char* STA_SSID = "YOUR_ROUTER_SSID";
 static const char* STA_PASS = "YOUR_ROUTER_PASS";
@@ -6445,6 +6451,8 @@ static void kklPurgeBuffers() {
   if (chipType == CHIP_FTDI) {
     sendControlTransfer(0x40, 0x00, 0x0001, 0x0001); // Purge RX
     sendControlTransfer(0x40, 0x00, 0x0002, 0x0001); // Purge TX
+  } else if (chipType == CHIP_CP210X) {
+    sendControlTransfer(0x41, 0x12, 0x000F, 0x0000); // Purge TX/RX FIFOs
   }
 }
 
@@ -6477,23 +6485,26 @@ static bool execute5BaudInit(uint8_t address, uint16_t targetBaud) {
   kklInitUart(targetBaud);
   kklSetBreak(false); // Idle HIGH (12В на K-Line)
   delay(250);
+  if (!usbDeviceReady) return false;
 
   const int64_t BIT_US = 200000LL; // 200.0 мс
   int64_t tStart = esp_timer_get_time();
 
-  auto waitDeadline = [&](int stepIndex) {
+  auto waitDeadline = [&](int stepIndex) -> bool {
     int64_t deadline = tStart + (stepIndex * BIT_US);
     while (esp_timer_get_time() < deadline) {
+      if (!usbDeviceReady) return false;
       int64_t remMs = (deadline - esp_timer_get_time()) / 1000LL;
       if (remMs > 8) {
         delay((uint32_t)(remMs - 4));
       }
     }
+    return usbDeviceReady;
   };
 
   // 1. Старт-бит: LOW (Break ON)
   kklSetBreak(true);
-  waitDeadline(1);
+  if (!waitDeadline(1)) return false;
 
   // 2..8. 7 бит адреса (LSB first, 7O1)
   uint8_t parity = 0;
@@ -6501,20 +6512,21 @@ static bool execute5BaudInit(uint8_t address, uint16_t targetBaud) {
     uint8_t bit = (address >> i) & 0x01;
     parity ^= bit;
     kklSetBreak(bit == 0);
-    waitDeadline(2 + i);
+    if (!waitDeadline(2 + i)) return false;
   }
 
   // 9. Бит нечётности (Odd parity)
   uint8_t parityBit = (parity != 0) ? 0 : 1;
   kklSetBreak(parityBit == 0);
-  waitDeadline(9);
+  if (!waitDeadline(9)) return false;
 
   // 10. Стоп-бит: HIGH (Break OFF)
   kklSetBreak(false);
-  waitDeadline(10);
+  if (!waitDeadline(10)) return false;
 
   // 11. Пауза 25 мс и переключение в штатный режим 8N1
   delay(25);
+  if (!usbDeviceReady) return false;
   kklInitUart(targetBaud);
   kklPurgeBuffers();
   return true;
@@ -6527,9 +6539,26 @@ static void closeCurrentUsbDevice() {
   usbVid = 0;
   usbPid = 0;
   if (usbDevHandle != nullptr) {
+    if (epInAddr != 0) {
+      usb_host_endpoint_halt(usbDevHandle, epInAddr);
+      usb_host_endpoint_flush(usbDevHandle, epInAddr);
+    }
+    if (epOutAddr != 0) {
+      usb_host_endpoint_halt(usbDevHandle, epOutAddr);
+      usb_host_endpoint_flush(usbDevHandle, epOutAddr);
+    }
     usb_host_interface_release(usbClientHandle, usbDevHandle, claimedIface);
     usb_host_device_close(usbClientHandle, usbDevHandle);
     usbDevHandle = nullptr;
+  }
+  epInAddr = 0;
+  epOutAddr = 0;
+  if (rxTransfer) {
+    usb_host_transfer_free(rxTransfer);
+    rxTransfer = nullptr;
+  }
+  if (txSem) {
+    xSemaphoreGive(txSem);
   }
 }
 
@@ -6609,10 +6638,6 @@ static void openNewUsbDevice(uint8_t devAddr) {
   kklPurgeBuffers();
   usbDeviceReady = true;
 
-  if (rxTransfer) {
-    usb_host_transfer_free(rxTransfer);
-    rxTransfer = nullptr;
-  }
   if (usb_host_transfer_alloc(epInMps, 0, &rxTransfer) == ESP_OK) {
     rxTransfer->device_handle = usbDevHandle;
     rxTransfer->bEndpointAddress = epInAddr;
@@ -6767,7 +6792,8 @@ static void handleIncomingTcpCommands() {
 
 void setup() {
   Serial.begin(115200);
-  Serial.println("\\n=== VENTO KWP1281 ESP32-S3 WI-FI BRIDGE ===");
+  delay(200);
+  Serial.println("\\n=== VENTO KWP1281 ESP32-S3 SUPERMINI WI-FI BRIDGE ===");
 
   ctrlSem = xSemaphoreCreateBinary();
   txSem = xSemaphoreCreateBinary();
@@ -6777,13 +6803,15 @@ void setup() {
     .skip_phy_setup = false,
     .intr_flags = ESP_INTR_FLAG_LEVEL1
   };
-  ESP_ERROR_CHECK(usb_host_install(&hostCfg));
-
-  ESP_ERROR_CHECK(usb_host_transfer_alloc(64, 0, &ctrlTransfer));
-  ESP_ERROR_CHECK(usb_host_transfer_alloc(256, 0, &txTransfer));
-
-  xTaskCreatePinnedToCore(usbHostLibTask, "usb_host_lib", 4096, nullptr, 5, nullptr, 0);
-  xTaskCreatePinnedToCore(usbClientTask, "usb_client", 4096, nullptr, 5, nullptr, 0);
+  esp_err_t hostErr = usb_host_install(&hostCfg);
+  if (hostErr != ESP_OK) {
+    Serial.printf("ОШИБКА usb_host_install (0x%x)! Проверьте USB CDC On Boot = Disabled!\\n", (int)hostErr);
+  } else {
+    ESP_ERROR_CHECK(usb_host_transfer_alloc(64, 0, &ctrlTransfer));
+    ESP_ERROR_CHECK(usb_host_transfer_alloc(256, 0, &txTransfer));
+    xTaskCreatePinnedToCore(usbHostLibTask, "usb_host_lib", 4096, nullptr, 5, nullptr, 0);
+    xTaskCreatePinnedToCore(usbClientTask, "usb_client", 4096, nullptr, 5, nullptr, 0);
+  }
 
   if (USE_STA_WIFI) {
     WiFi.mode(WIFI_STA);
@@ -6796,11 +6824,12 @@ void setup() {
     }
     Serial.println();
     if (WiFi.status() == WL_CONNECTED) {
-      Serial.print("IP адрес ESP32: ");
+      Serial.print("IP адрес ESP32-S3 SuperMini: ");
       Serial.println(WiFi.localIP());
     }
   } else {
     WiFi.mode(WIFI_AP);
+    WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
     WiFi.softAP(AP_SSID, AP_PASS);
     Serial.printf("Точка доступа запущена: SSID=%s PASS=%s\\n", AP_SSID, AP_PASS);
     Serial.print("IP адрес моста: ");
@@ -6808,6 +6837,7 @@ void setup() {
   }
 
   WiFi.setSleep(false);
+  WiFi.setTxPower(WIFI_POWER_17dBm);
   tcpServer.begin();
   tcpServer.setNoDelay(true);
   Serial.printf("TCP сервер KWP1281 слушает порт %u\\n", TCP_PORT);
@@ -6815,7 +6845,11 @@ void setup() {
 
 void loop() {
   if (tcpServer.hasClient()) {
+#if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
+    WiFiClient newClient = tcpServer.accept();
+#else
     WiFiClient newClient = tcpServer.available();
+#endif
     if (newClient) {
       if (tcpClient && tcpClient.connected()) {
         tcpClient.stop();
@@ -6849,7 +6883,7 @@ void loop() {
     filename: 'schematic.svg',
     language: 'xml',
     description: 'Векторная схема подключения ESP32-S3 к USB KKL кабелю, питанию 12В->5В и OBD-II VW Vento',
-    content: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 740" width="1120" height="740" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
+    content: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 770" width="1160" height="770" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
   <defs>
     <marker id="arrowBlue" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
       <polygon points="0 0, 10 3.5, 0 7" fill="#38BDF8" />
@@ -6860,147 +6894,163 @@ void loop() {
     <marker id="arrowAmber" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
       <polygon points="0 0, 10 3.5, 0 7" fill="#F59E0B" />
     </marker>
+    <marker id="arrowRed" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#EF4444" />
+    </marker>
   </defs>
 
   <!-- Background -->
-  <rect width="1120" height="740" fill="#090D16" rx="12" />
-  <rect x="16" y="16" width="1088" height="708" fill="none" stroke="#1E293B" stroke-width="2" rx="10" />
+  <rect width="1160" height="770" fill="#090D16" rx="12" />
+  <rect x="16" y="16" width="1128" height="738" fill="none" stroke="#1E293B" stroke-width="2" rx="10" />
 
   <!-- Title -->
-  <text x="560" y="52" text-anchor="middle" fill="#38BDF8" font-size="20" font-weight="bold">СХЕМА ПОДКЛЮЧЕНИЯ: ESP32-S3 WI-FI МОСТ ↔ USB KKL КАБЕЛЬ ↔ VW VENTO 1995</text>
-  <text x="560" y="74" text-anchor="middle" fill="#94A3B8" font-size="13">Нативный USB Host (GPIO19 D- / GPIO20 D+) • Питание шины USB +5В • Точка доступа VENTO-KKL-WIFI (192.168.4.1:3333)</text>
+  <text x="580" y="50" text-anchor="middle" fill="#38BDF8" font-size="20" font-weight="bold">СХЕМА ПОДКЛЮЧЕНИЯ: ESP32-S3 SUPERMINI WI-FI ↔ USB KKL ↔ VW VENTO 1995</text>
+  <text x="580" y="72" text-anchor="middle" fill="#94A3B8" font-size="13">Единый порт USB-C (GPIO19 D- / GPIO20 D+) • Инжекция +5В на USB VBUS • Точка доступа VENTO-KKL-WIFI (192.168.4.1:3333)</text>
 
-  <!-- BLOCK 1: PHONE -->
-  <rect x="40" y="115" width="220" height="220" rx="12" fill="#0F172A" stroke="#38BDF8" stroke-width="2" />
-  <text x="150" y="145" text-anchor="middle" fill="#38BDF8" font-size="15" font-weight="bold">СМАРТФОН ANDROID</text>
-  <text x="150" y="166" text-anchor="middle" fill="#CBD5E1" font-size="12">Приложение:</text>
-  <text x="150" y="184" text-anchor="middle" fill="#FFFFFF" font-size="13" font-weight="bold">Vento Diagnostic</text>
-  <rect x="58" y="202" width="184" height="76" rx="8" fill="#1E293B" stroke="#334155" />
-  <text x="150" y="224" text-anchor="middle" fill="#2DD4BF" font-size="12" font-weight="bold">Режим: WI-FI (ESP32)</text>
-  <text x="150" y="244" text-anchor="middle" fill="#E2E8F0" font-size="11">SSID: VENTO-KKL-WIFI</text>
-  <text x="150" y="262" text-anchor="middle" fill="#E2E8F0" font-size="11">TCP: 192.168.4.1 : 3333</text>
-  <text x="150" y="314" text-anchor="middle" fill="#94A3B8" font-size="11">Протокол KWP1281 поверх TCP</text>
+  <!-- BLOCK 1: PHONE / HEAD UNIT -->
+  <rect x="38" y="105" width="235" height="235" rx="12" fill="#0F172A" stroke="#38BDF8" stroke-width="2" />
+  <text x="155" y="135" text-anchor="middle" fill="#38BDF8" font-size="14" font-weight="bold">ANDROID / МАГНИТОЛА 7"</text>
+  <text x="155" y="156" text-anchor="middle" fill="#CBD5E1" font-size="12">Приложение:</text>
+  <text x="155" y="175" text-anchor="middle" fill="#FFFFFF" font-size="13" font-weight="bold">Vento Diagnostic</text>
+  <rect x="54" y="192" width="203" height="88" rx="8" fill="#1E293B" stroke="#334155" />
+  <text x="155" y="213" text-anchor="middle" fill="#2DD4BF" font-size="12" font-weight="bold">⚙ Настройки → WI-FI (ESP32)</text>
+  <text x="155" y="234" text-anchor="middle" fill="#E2E8F0" font-size="11">SSID: VENTO-KKL-WIFI</text>
+  <text x="155" y="252" text-anchor="middle" fill="#E2E8F0" font-size="11">Пароль: ventokkl</text>
+  <text x="155" y="270" text-anchor="middle" fill="#38BDF8" font-size="11">TCP: 192.168.4.1 : 3333</text>
+  <text x="155" y="316" text-anchor="middle" fill="#94A3B8" font-size="11">Протокол KWP1281 поверх TCP</text>
 
   <!-- WIFI LINK -->
-  <line x1="264" y1="225" x2="352" y2="225" stroke="#38BDF8" stroke-width="3" stroke-dasharray="6,5" marker-end="url(#arrowBlue)" />
-  <text x="308" y="210" text-anchor="middle" fill="#38BDF8" font-size="12" font-weight="bold">Wi-Fi</text>
-  <text x="308" y="246" text-anchor="middle" fill="#94A3B8" font-size="11">2.4 ГГц</text>
+  <line x1="277" y1="220" x2="365" y2="220" stroke="#38BDF8" stroke-width="3" stroke-dasharray="6,5" marker-end="url(#arrowBlue)" />
+  <text x="321" y="205" text-anchor="middle" fill="#38BDF8" font-size="12" font-weight="bold">Wi-Fi</text>
+  <text x="321" y="241" text-anchor="middle" fill="#94A3B8" font-size="11">2.4 ГГц</text>
 
-  <!-- BLOCK 2: ESP32-S3 -->
-  <rect x="358" y="105" width="290" height="295" rx="12" fill="#0F172A" stroke="#10B981" stroke-width="2" />
-  <text x="503" y="135" text-anchor="middle" fill="#10B981" font-size="16" font-weight="bold">ПЛАТА ESP32-S3</text>
-  <text x="503" y="154" text-anchor="middle" fill="#94A3B8" font-size="11">(ESP32-S3-DevKitC-1 / N16R8)</text>
+  <!-- BLOCK 2: ESP32-S3 SUPERMINI -->
+  <rect x="372" y="100" width="318" height="315" rx="12" fill="#0F172A" stroke="#10B981" stroke-width="2" />
+  <text x="531" y="128" text-anchor="middle" fill="#10B981" font-size="16" font-weight="bold">ESP32-S3 SUPERMINI</text>
+  <text x="531" y="147" text-anchor="middle" fill="#94A3B8" font-size="11">4MB Flash • 1 порт USB-C (GPIO19/20)</text>
 
-  <!-- Internal MCU Pinout Box -->
-  <rect x="378" y="170" width="250" height="156" rx="8" fill="#1E293B" stroke="#334155" />
-  <text x="503" y="192" text-anchor="middle" fill="#F8FAFC" font-size="12" font-weight="bold">Распиновка USB Host OTG</text>
+  <!-- SuperMini Board Representation -->
+  <rect x="392" y="162" width="278" height="170" rx="8" fill="#1E293B" stroke="#334155" />
+  <rect x="478" y="156" width="106" height="22" rx="4" fill="#334155" stroke="#64748B" />
+  <text x="531" y="171" text-anchor="middle" fill="#F8FAFC" font-size="11" font-weight="bold">USB-C (OTG)</text>
 
-  <circle cx="614" cy="216" r="5" fill="#EF4444" />
-  <text x="394" y="220" fill="#FCA5A5" font-size="12" font-weight="bold">5V (IN/VBUS)</text>
-  <text x="598" y="220" text-anchor="end" fill="#FCA5A5" font-size="11">Красный (+5В)</text>
+  <text x="410" y="202" fill="#FACC15" font-size="11" font-weight="bold">Кнопки: [BOOT] + [RST]</text>
+  <text x="410" y="218" fill="#94A3B8" font-size="10">Зажать BOOT → нажать RST для прошивки</text>
 
-  <circle cx="614" cy="244" r="5" fill="#F8FAFC" />
-  <text x="394" y="248" fill="#F8FAFC" font-size="12" font-weight="bold">GPIO 19 (D-)</text>
-  <text x="598" y="248" text-anchor="end" fill="#CBD5E1" font-size="11">Белый (Data-)</text>
+  <line x1="406" y1="229" x2="656" y2="229" stroke="#334155" stroke-width="1" />
 
-  <circle cx="614" cy="272" r="5" fill="#22C55E" />
-  <text x="394" y="276" fill="#86EFAC" font-size="12" font-weight="bold">GPIO 20 (D+)</text>
-  <text x="598" y="276" text-anchor="end" fill="#86EFAC" font-size="11">Зелёный (Data+)</text>
+  <text x="410" y="248" fill="#FCA5A5" font-size="11" font-weight="bold">Пин 5V</text>
+  <text x="654" y="248" text-anchor="end" fill="#FCA5A5" font-size="10">Вход +5В (ток наружу НЕ идёт!)</text>
 
-  <circle cx="614" cy="300" r="5" fill="#64748B" />
-  <text x="394" y="304" fill="#94A3B8" font-size="12" font-weight="bold">GND</text>
-  <text x="598" y="304" text-anchor="end" fill="#94A3B8" font-size="11">Чёрный (Минус)</text>
+  <text x="410" y="268" fill="#94A3B8" font-size="11" font-weight="bold">Пин GND</text>
+  <text x="654" y="268" text-anchor="end" fill="#94A3B8" font-size="10">Общий минус питания</text>
 
-  <text x="503" y="352" text-anchor="middle" fill="#FACC15" font-size="11" font-weight="bold">5-бод init 200.0 мс/бит (esp_timer)</text>
-  <text x="503" y="372" text-anchor="middle" fill="#94A3B8" font-size="11">Порт UART/COM — только для прошивки</text>
-  <text x="503" y="388" text-anchor="middle" fill="#94A3B8" font-size="11">Порт USB/OTG — выведен на GPIO19/20</text>
+  <text x="410" y="288" fill="#38BDF8" font-size="11" font-weight="bold">GPIO43 / 44</text>
+  <text x="654" y="288" text-anchor="end" fill="#94A3B8" font-size="10">UART0 TX/RX (отладка 115200)</text>
 
-  <!-- USB WIRES ESP32 -> USB-A / KKL -->
-  <line x1="648" y1="216" x2="736" y2="216" stroke="#EF4444" stroke-width="3" />
-  <line x1="648" y1="244" x2="736" y2="244" stroke="#E2E8F0" stroke-width="3" />
-  <line x1="648" y1="272" x2="736" y2="272" stroke="#22C55E" stroke-width="3" />
-  <line x1="648" y1="300" x2="736" y2="300" stroke="#64748B" stroke-width="3" />
-  <text x="692" y="204" text-anchor="middle" fill="#CBD5E1" font-size="11" font-weight="bold">USB 2.0</text>
+  <text x="410" y="314" fill="#86EFAC" font-size="10" font-weight="bold">ВАЖНО: GPIO19 (D-) и GPIO20 (D+)</text>
+  <text x="410" y="327" fill="#CBD5E1" font-size="10">разведены ТОЛЬКО в порт USB-C!</text>
+
+  <text x="531" y="356" text-anchor="middle" fill="#FACC15" font-size="11" font-weight="bold">Arduino: USB CDC On Boot = Disabled</text>
+  <text x="531" y="375" text-anchor="middle" fill="#CBD5E1" font-size="11">Flash: 4MB (32Mb) • PSRAM: Disabled</text>
+  <text x="531" y="394" text-anchor="middle" fill="#94A3B8" font-size="11">5-бод init 200.0 мс/бит (esp_timer)</text>
+
+  <!-- USB-C OTG + VBUS LINK -> KKL -->
+  <line x1="690" y1="196" x2="778" y2="196" stroke="#EF4444" stroke-width="3" />
+  <line x1="690" y1="226" x2="778" y2="226" stroke="#E2E8F0" stroke-width="3" />
+  <line x1="690" y1="256" x2="778" y2="256" stroke="#22C55E" stroke-width="3" />
+  <line x1="690" y1="286" x2="778" y2="286" stroke="#64748B" stroke-width="3" />
+  <text x="734" y="182" text-anchor="middle" fill="#CBD5E1" font-size="11" font-weight="bold">USB-C OTG</text>
+  <text x="734" y="306" text-anchor="middle" fill="#FCA5A5" font-size="10" font-weight="bold">+5V VBUS</text>
 
   <!-- BLOCK 3: USB KKL ADAPTER -->
-  <rect x="736" y="125" width="340" height="235" rx="12" fill="#0F172A" stroke="#F59E0B" stroke-width="2" />
-  <text x="906" y="155" text-anchor="middle" fill="#F59E0B" font-size="15" font-weight="bold">КАБЕЛЬ USB KKL 409.1</text>
-  <text x="906" y="175" text-anchor="middle" fill="#CBD5E1" font-size="12">Гнездо USB-A Female (или OTG)</text>
+  <rect x="780" y="115" width="342" height="250" rx="12" fill="#0F172A" stroke="#F59E0B" stroke-width="2" />
+  <text x="951" y="145" text-anchor="middle" fill="#F59E0B" font-size="15" font-weight="bold">КАБЕЛЬ USB KKL 409.1</text>
+  <text x="951" y="165" text-anchor="middle" fill="#CBD5E1" font-size="12">Гнездо USB-A (через OTG Y-кабель / переходник)</text>
 
-  <rect x="756" y="192" width="300" height="106" rx="8" fill="#1E293B" stroke="#334155" />
-  <text x="772" y="218" fill="#FCA5A5" font-size="12">Pin 1 (+5V VBUS)</text>
-  <text x="1040" y="218" text-anchor="end" fill="#94A3B8" font-size="11">Питание чипа USB</text>
-  <text x="772" y="242" fill="#F8FAFC" font-size="12">Pin 2 (D-)</text>
-  <text x="1040" y="242" text-anchor="end" fill="#94A3B8" font-size="11">к GPIO19</text>
-  <text x="772" y="266" fill="#86EFAC" font-size="12">Pin 3 (D+)</text>
-  <text x="1040" y="266" text-anchor="end" fill="#94A3B8" font-size="11">к GPIO20</text>
-  <text x="772" y="290" fill="#94A3B8" font-size="12">Pin 4 (GND)</text>
-  <text x="1040" y="290" text-anchor="end" fill="#94A3B8" font-size="11">Общая земля</text>
+  <rect x="800" y="180" width="302" height="114" rx="8" fill="#1E293B" stroke="#334155" />
+  <text x="816" y="204" fill="#FCA5A5" font-size="12">Pin 1 (+5V VBUS)</text>
+  <text x="1086" y="204" text-anchor="end" fill="#FCA5A5" font-size="11">от +5В (Y-кабель / DC-DC)</text>
+  <text x="816" y="230" fill="#F8FAFC" font-size="12">Pin 2 (D- Белый)</text>
+  <text x="1086" y="230" text-anchor="end" fill="#94A3B8" font-size="11">к USB-C D- (GPIO19)</text>
+  <text x="816" y="256" fill="#86EFAC" font-size="12">Pin 3 (D+ Зелёный)</text>
+  <text x="1086" y="256" text-anchor="end" fill="#94A3B8" font-size="11">к USB-C D+ (GPIO20)</text>
+  <text x="816" y="282" fill="#94A3B8" font-size="12">Pin 4 (GND Чёрный)</text>
+  <text x="1086" y="282" text-anchor="end" fill="#94A3B8" font-size="11">Общая земля</text>
 
-  <text x="906" y="324" text-anchor="middle" fill="#38BDF8" font-size="11" font-weight="bold">Чипы: FTDI FT232 (0x0403) • CH340 • CP2102</text>
-  <text x="906" y="344" text-anchor="middle" fill="#94A3B8" font-size="11">Преобразователь 5В UART ↔ 12В K-Line</text>
+  <text x="951" y="322" text-anchor="middle" fill="#38BDF8" font-size="11" font-weight="bold">Чипы: FTDI FT232 (0x0403) • CH340 • CP2102</text>
+  <text x="951" y="343" text-anchor="middle" fill="#94A3B8" font-size="11">Преобразователь 5В UART ↔ 12В K-Line</text>
 
   <!-- BLOCK 4: POWER DC-DC 12V -> 5V -->
-  <rect x="358" y="455" width="290" height="225" rx="12" fill="#0F172A" stroke="#EC4899" stroke-width="2" />
-  <text x="503" y="485" text-anchor="middle" fill="#F472B6" font-size="15" font-weight="bold">ПИТАНИЕ 12В → 5В</text>
-  <text x="503" y="505" text-anchor="middle" fill="#CBD5E1" font-size="12">DC-DC (LM2596 / Mini360) или 5В USB</text>
+  <rect x="372" y="470" width="318" height="245" rx="12" fill="#0F172A" stroke="#EC4899" stroke-width="2" />
+  <text x="531" y="500" text-anchor="middle" fill="#F472B6" font-size="15" font-weight="bold">ПИТАНИЕ 5В (ДЛЯ OTG И ПЛАТЫ)</text>
+  <text x="531" y="520" text-anchor="middle" fill="#CBD5E1" font-size="12">Y-кабель от 5В ИЛИ DC-DC 12В→5.0В</text>
 
-  <rect x="378" y="522" width="250" height="106" rx="8" fill="#1E293B" stroke="#334155" />
-  <text x="503" y="546" text-anchor="middle" fill="#FDE047" font-size="12" font-weight="bold">ВАЖНО ДЛЯ ESP32-S3-DevKitC!</text>
-  <text x="503" y="568" text-anchor="middle" fill="#E2E8F0" font-size="11">Разъём USB-OTG на плате сам НЕ</text>
-  <text x="503" y="584" text-anchor="middle" fill="#E2E8F0" font-size="11">подаёт 5В наружу без перемычки.</text>
-  <text x="503" y="604" text-anchor="middle" fill="#86EFAC" font-size="11">Подайте +5В на 5V пин И на USB VBUS!</text>
-  <text x="503" y="654" text-anchor="middle" fill="#94A3B8" font-size="11">Потребление с KKL кабелем: ~180–250 мА</text>
+  <rect x="392" y="536" width="278" height="122" rx="8" fill="#1E293B" stroke="#334155" />
+  <text x="531" y="560" text-anchor="middle" fill="#FDE047" font-size="12" font-weight="bold">ЗАЩИТНЫЙ ДИОД НА SUPERMINI!</text>
+  <text x="531" y="582" text-anchor="middle" fill="#E2E8F0" font-size="11">Пин 5V НЕ подаёт питание в порт USB-C.</text>
+  <text x="531" y="602" text-anchor="middle" fill="#86EFAC" font-size="11">Вариант А: USB-C OTG Y-кабель (без пайки)</text>
+  <text x="531" y="620" text-anchor="middle" fill="#CBD5E1" font-size="11">питает одновременно и плату, и KKL!</text>
+  <text x="531" y="642" text-anchor="middle" fill="#FCA5A5" font-size="11">Вариант Б: +5.0В с DC-DC подать на 5V И VBUS</text>
+  <text x="531" y="688" text-anchor="middle" fill="#94A3B8" font-size="11">Потребление с KKL кабелем: ~180–250 мА</text>
 
   <!-- POWER LINE FROM DC-DC TO ESP32 5V/GND & USB VBUS -->
-  <line x1="450" y1="455" x2="450" y2="405" stroke="#EF4444" stroke-width="3" marker-end="url(#arrowAmber)" />
-  <line x1="556" y1="455" x2="556" y2="405" stroke="#64748B" stroke-width="3" />
-  <text x="415" y="435" text-anchor="middle" fill="#FCA5A5" font-size="11" font-weight="bold">+5В</text>
-  <text x="588" y="435" text-anchor="middle" fill="#94A3B8" font-size="11">GND</text>
+  <line x1="470" y1="470" x2="470" y2="420" stroke="#EF4444" stroke-width="3" marker-end="url(#arrowRed)" />
+  <line x1="590" y1="470" x2="590" y2="420" stroke="#64748B" stroke-width="3" />
+  <text x="435" y="450" text-anchor="middle" fill="#FCA5A5" font-size="11" font-weight="bold">+5.0В</text>
+  <text x="625" y="450" text-anchor="middle" fill="#94A3B8" font-size="11">GND</text>
+
+  <!-- Power feed line to KKL VBUS -->
+  <path d="M 690 545 L 734 545 L 734 196" fill="none" stroke="#EF4444" stroke-width="2" stroke-dasharray="5,4" />
+  <text x="734" y="410" text-anchor="middle" fill="#FCA5A5" font-size="10" transform="rotate(-90 734 410)">Питание +5В на VBUS KKL</text>
 
   <!-- BLOCK 5: CAR OBD-II -->
-  <rect x="736" y="455" width="340" height="225" rx="12" fill="#0F172A" stroke="#A78BFA" stroke-width="2" />
-  <text x="906" y="485" text-anchor="middle" fill="#A78BFA" font-size="15" font-weight="bold">VW VENTO 1995 (OBD-II / 2x2)</text>
-  <text x="906" y="505" text-anchor="middle" fill="#CBD5E1" font-size="12">ЭБУ 1.8 ADZ (0x01) + Иммобилайзер (0x25)</text>
+  <rect x="780" y="470" width="342" height="245" rx="12" fill="#0F172A" stroke="#A78BFA" stroke-width="2" />
+  <text x="951" y="500" text-anchor="middle" fill="#A78BFA" font-size="15" font-weight="bold">VW VENTO 1995 (OBD-II / 2x2)</text>
+  <text x="951" y="520" text-anchor="middle" fill="#CBD5E1" font-size="12">ЭБУ 1.8 ADZ (0x01) + Иммобилайзер (0x25)</text>
 
-  <rect x="756" y="522" width="300" height="106" rx="8" fill="#1E293B" stroke="#334155" />
-  <text x="772" y="546" fill="#38BDF8" font-size="12" font-weight="bold">Pin 7 (K-Line)</text>
-  <text x="1040" y="546" text-anchor="end" fill="#CBD5E1" font-size="11">серо-белый (KWP1281)</text>
-  <text x="772" y="570" fill="#FCA5A5" font-size="12" font-weight="bold">Pin 16 (+12В)</text>
-  <text x="1040" y="570" text-anchor="end" fill="#CBD5E1" font-size="11">к KKL + вход DC-DC</text>
-  <text x="772" y="594" fill="#94A3B8" font-size="12" font-weight="bold">Pin 4, 5 (GND)</text>
-  <text x="1040" y="594" text-anchor="end" fill="#CBD5E1" font-size="11">масса авто и DC-DC</text>
-  <text x="772" y="618" fill="#64748B" font-size="11">2x2: Белая (K), Чёрная (+12В / -GND)</text>
+  <rect x="800" y="536" width="302" height="122" rx="8" fill="#1E293B" stroke="#334155" />
+  <text x="816" y="562" fill="#38BDF8" font-size="12" font-weight="bold">Pin 7 (K-Line)</text>
+  <text x="1086" y="562" text-anchor="end" fill="#CBD5E1" font-size="11">серо-белый (KWP1281)</text>
+  <text x="816" y="588" fill="#FCA5A5" font-size="12" font-weight="bold">Pin 16 (+12В)</text>
+  <text x="1086" y="588" text-anchor="end" fill="#CBD5E1" font-size="11">к KKL + вход DC-DC</text>
+  <text x="816" y="614" fill="#94A3B8" font-size="12" font-weight="bold">Pin 4, 5 (GND)</text>
+  <text x="1086" y="614" text-anchor="end" fill="#CBD5E1" font-size="11">масса авто и DC-DC</text>
+  <text x="816" y="642" fill="#64748B" font-size="11">2x2: Белая (K), Чёрная (+12В / -GND)</text>
 
-  <text x="906" y="654" text-anchor="middle" fill="#10B981" font-size="11" font-weight="bold">Скорость: 5 бод старт → 9600 бод 8N1</text>
+  <text x="951" y="688" text-anchor="middle" fill="#10B981" font-size="11" font-weight="bold">Скорость: 5 бод старт → 9600 бод 8N1</text>
 
   <!-- KKL -> OBD-II CONNECTION -->
-  <line x1="906" y1="360" x2="906" y2="449" stroke="#A78BFA" stroke-width="3" marker-end="url(#arrowGreen)" />
-  <text x="980" y="410" text-anchor="middle" fill="#A78BFA" font-size="12" font-weight="bold">OBD-II Вилка</text>
+  <line x1="951" y1="365" x2="951" y2="464" stroke="#A78BFA" stroke-width="3" marker-end="url(#arrowGreen)" />
+  <text x="1025" y="420" text-anchor="middle" fill="#A78BFA" font-size="12" font-weight="bold">OBD-II Вилка</text>
 
   <!-- OBD-II 12V -> DC-DC POWER -->
-  <line x1="736" y1="570" x2="654" y2="570" stroke="#F59E0B" stroke-width="3" marker-end="url(#arrowAmber)" />
-  <text x="695" y="556" text-anchor="middle" fill="#FDE047" font-size="11" font-weight="bold">+12V / GND</text>
+  <line x1="780" y1="590" x2="696" y2="590" stroke="#F59E0B" stroke-width="3" marker-end="url(#arrowAmber)" />
+  <text x="738" y="576" text-anchor="middle" fill="#FDE047" font-size="11" font-weight="bold">+12V / GND</text>
 
   <!-- ASSEMBLY NOTES BOX BOTTOM LEFT -->
-  <rect x="40" y="365" width="290" height="315" rx="12" fill="#0F172A" stroke="#334155" stroke-width="2" />
-  <text x="185" y="395" text-anchor="middle" fill="#38BDF8" font-size="14" font-weight="bold">ДВА ВАРИАНТА СБОРКИ</text>
+  <rect x="38" y="365" width="305" height="350" rx="12" fill="#0F172A" stroke="#334155" stroke-width="2" />
+  <text x="190" y="395" text-anchor="middle" fill="#38BDF8" font-size="14" font-weight="bold">ПРОШИВКА И СБОРКА SUPERMINI</text>
 
-  <text x="58" y="425" fill="#10B981" font-size="12" font-weight="bold">Вариант 1 (без пайки пинов):</text>
-  <text x="58" y="445" fill="#CBD5E1" font-size="11">• Кабель USB-C OTG Y-splitter</text>
-  <text x="58" y="463" fill="#CBD5E1" font-size="11">• Вход Y-кабеля → 5В (повербанк</text>
-  <text x="58" y="479" fill="#CBD5E1" font-size="11">  или адаптер в прикуриватель)</text>
-  <text x="58" y="497" fill="#CBD5E1" font-size="11">• Выход OTG → KKL кабель</text>
-  <text x="58" y="515" fill="#CBD5E1" font-size="11">• Type-C штекер → порт USB/OTG</text>
+  <text x="54" y="425" fill="#10B981" font-size="12" font-weight="bold">1. Режим прошивки (Arduino IDE):</text>
+  <text x="54" y="445" fill="#CBD5E1" font-size="11">• Зажать BOOT → нажать RST →</text>
+  <text x="54" y="461" fill="#CBD5E1" font-size="11">  отпустить BOOT (появится COM)</text>
+  <text x="54" y="479" fill="#FDE047" font-size="11">• USB CDC On Boot: Disabled</text>
+  <text x="54" y="496" fill="#CBD5E1" font-size="11">• Flash: 4MB • PSRAM: Disabled</text>
 
-  <line x1="58" y1="534" x2="312" y2="534" stroke="#1E293B" stroke-width="1.5" />
+  <line x1="54" y1="514" x2="326" y2="514" stroke="#1E293B" stroke-width="1.5" />
 
-  <text x="58" y="560" fill="#F59E0B" font-size="12" font-weight="bold">Вариант 2 (компактный в корпус):</text>
-  <text x="58" y="580" fill="#CBD5E1" font-size="11">• Гнездо USB-A (4 провода):</text>
-  <text x="58" y="598" fill="#FCA5A5" font-size="11">  1(VBUS)→5V,  4(GND)→GND</text>
-  <text x="58" y="616" fill="#86EFAC" font-size="11">  2(D-)→GPIO19, 3(D+)→GPIO20</text>
-  <text x="58" y="636" fill="#CBD5E1" font-size="11">• Питание от OBD-II Pin 16/4</text>
-  <text x="58" y="654" fill="#CBD5E1" font-size="11">  через DC-DC 12В → 5В на 5V/GND</text>
+  <text x="54" y="540" fill="#38BDF8" font-size="12" font-weight="bold">2. Вариант А (OTG Y-кабель):</text>
+  <text x="54" y="560" fill="#CBD5E1" font-size="11">• USB-C штекер → в SuperMini</text>
+  <text x="54" y="577" fill="#CBD5E1" font-size="11">• Хвост питания → 5В (повербанк /</text>
+  <text x="54" y="593" fill="#CBD5E1" font-size="11">  прикуриватель). Пайка не нужна!</text>
+
+  <line x1="54" y1="612" x2="326" y2="612" stroke="#1E293B" stroke-width="1.5" />
+
+  <text x="54" y="638" fill="#F59E0B" font-size="12" font-weight="bold">3. Вариант Б (DC-DC от OBD-II):</text>
+  <text x="54" y="658" fill="#CBD5E1" font-size="11">• Настроить выход ровно на 5.00В</text>
+  <text x="54" y="676" fill="#FCA5A5" font-size="11">• +5В подать на 5V пин И на</text>
+  <text x="54" y="693" fill="#FCA5A5" font-size="11">  красный провод VBUS OTG-хвоста</text>
 </svg>
 `
   },
@@ -7009,11 +7059,12 @@ void loop() {
     filename: 'WIRING_AND_ASSEMBLY.md',
     language: 'markdown',
     description: 'Детальная распиновка, нюансы питания VBUS и 2 варианта сборки ESP32-S3 моста',
-    content: `# Схема и детальная сборка ESP32-S3 Wi-Fi ↔ USB KKL моста
+    content: `# Схема и детальная сборка ESP32-S3 SuperMini Wi-Fi ↔ USB KKL моста
 
-Полное руководство по аппаратной сборке, питанию USB-шины и подключению к автомобилю **VW Vento 1995 (1.8 ADZ, Mono-Motronic 1.2.3 + Иммобилайзер 1H0 953 257)**.
+Полное руководство по аппаратной сборке, питанию USB-шины и подключению к автомобилю **VW Vento 1995 (1.8 ADZ, Mono-Motronic 1.2.3 + Иммобилайзер 1H0 953 257)** на базе **ESP32-S3 SuperMini**.
 
-> Графическая схема соединений находится рядом в файле [\`schematic.svg\`](./schematic.svg).
+> Графическая схема соединений: [\`schematic.svg\`](./schematic.svg).  
+> Подробная методика прошивки Arduino IDE и распиновка SuperMini: [\`ESP32_S3_SUPERMINI_GUIDE.md\`](./ESP32_S3_SUPERMINI_GUIDE.md).
 
 ---
 
@@ -7021,69 +7072,60 @@ void loop() {
 
 | Компонент | Рекомендация / Модель | Назначение |
 |---|---|---|
-| **Микроконтроллер** | **ESP32-S3** (\`ESP32-S3-DevKitC-1\`, \`N16R8\`, \`SuperMini\` или аналог) | Имеет **аппаратный USB-OTG Host** (\`GPIO19\`/\`GPIO20\`) и Wi-Fi 2.4 ГГц |
+| **Микроконтроллер** | **ESP32-S3 SuperMini** *(основной вариант)* или другой ESP32-S3 | Встроенный **USB-OTG Host** (\`GPIO19\`/\`GPIO20\`) и Wi-Fi 2.4 ГГц |
 | **Диагностический кабель** | **KKL VAG-COM 409.1 USB** (чипы **FT232RL**, **CH340** или **CP2102**) | Преобразователь USB ↔ K-Line 12В (KWP1281) |
-| **Питание +5В** | Повербанк / USB-адаптер в прикуриватель **ЛИБО** модуль DC-DC \`12V → 5V\` (\`Mini360\` / \`LM2596\`) | Питание платы ESP32-S3 и микросхемы FT232/CH340 в KKL кабеле (~200 мА) |
-| **Разъём USB для KKL** | OTG Y-кабель с доп. питанием **ЛИБО** розетка **USB-A Female** (4 пина) | Физическое подключение штекера KKL-кабеля к ESP32-S3 |
+| **Питание +5В** | Повербанк / USB-адаптер в прикуриватель **ЛИБО** модуль DC-DC \`12V → 5V\` (\`Mini360\` / \`LM2596\`) | Питание платы ESP32-S3 SuperMini и микросхемы FT232/CH340 (~200 мА) |
+| **Подключение KKL к порту USB-C** | **USB-C OTG Y-кабель** с доп. питанием **ЛИБО** штекер USB-C OTG + розетка **USB-A Female** | На ESP32-S3 SuperMini линии \`GPIO19\`/\`GPIO20\` выведены **только в порт USB-C** |
 | **Переходник 2x2 (если нужен)** | Кабель \`2x2 VAG → OBD-II 16-pin\` | Только для ранних Vento/Golf 3 без 16-пинового разъёма у пепельницы |
 
-> **Почему нельзя взять обычный классический ESP32 (ESP-WROOM-32)?**
-> В обычном ESP32 нет встроенного контроллера USB Host — он умеет работать только через UART. Для прямого подключения готового **USB KKL кабеля** нужен именно **ESP32-S3** (или ESP32-S2).
+---
+
+## 2. Критически важная особенность питания USB-OTG на ESP32-S3 SuperMini
+
+На плате **ESP32-S3 SuperMini** установлен **один порт USB-C** и защитный диод на линии питания:
+- Если подать \`+5В\` только на боковой контакт **\`5V\`** платы, диод **НЕ пропускает питание обратно наружу** в гнездо USB-C на подключённый KKL кабель!
+- В результате светодиод на USB KKL кабеле (и чип FT232/CH340) **не получает +5В** и ESP32 не видит кабель.
+- Кроме того, контакты **\`GPIO19 (D-)\`** и **\`GPIO20 (D+)\`** не выведены на боковые штырьки SuperMini — поэтому KKL подключается **через разъём USB-C** платы (либо подпаивается в разрыв кабеля USB-C OTG).
 
 ---
 
-## 2. Критически важная особенность питания USB-OTG на ESP32-S3
+## 3. Вариант А: Сборка без пайки (USB-C OTG Y-разветвитель)
 
-На большинстве плат **ESP32-S3-DevKitC-1** (с двумя портами USB-C: \`UART/COM\` и \`USB/OTG\`):
-- Если подать питание только в порт \`UART/COM\`, напряжение \`+5V\` **НЕ выходит** на контакт \`VBUS\` разъёма \`USB/OTG\` (защитный диод на плате пропускает ток только внутрь, но не наружу!).
-- В результате светодиод на USB KKL кабеле (или чип FT232/CH340) **не получает +5В от USB** и ESP32 не видит кабель!
-
-Ниже приведены **два проверенных способа сборки**, полностью решающие эту проблему.
-
----
-
-## 3. Вариант А: Сборка без пайки (через OTG Y-разветвитель)
-
-Идеально для быстрого старта без паяльника:
+Оптимальный и самый надёжный способ для **ESP32-S3 SuperMini**:
 
 \`\`\`text
 [Повербанк / Прикуриватель 5В] ──(питание USB)──┐
-                                                 ├──► [USB-C OTG Y-кабель] ──► Порт [USB/OTG] на ESP32-S3
-[USB KKL кабель 409.1] ──────────(USB-A)─────────┘                                  │
-                                                                               Wi-Fi (192.168.4.1:3333)
-                                                                                    ▼
-                                                                             [Телефон Android]
+                                                 ├──► [USB-C OTG Y-кабель] ──► Порт [USB-C] на ESP32-S3 SuperMini
+[USB KKL кабель 409.1] ──────────(USB-A)─────────┘                                        │
+                                                                                    Wi-Fi (192.168.4.1:3333)
+                                                                                          ▼
+                                                                              [Телефон / Магнитола 7"]
 \`\`\`
 
-1. Возьмите **USB-C OTG Y-кабель с дополнительным питанием** (папа USB-C → мама USB-A для KKL + хвост питания +5В).
-2. Вставьте папу **USB-C** в порт **\`USB\`** (или \`OTG\`) на плате ESP32-S3 (не в \`UART\`!).
-3. В **USB-A** вставьте кабель KKL 409.1.
-4. На вход питания Y-кабеля подайте +5В от прикуривателя или повербанка — одновременно запитаются и ESP32-S3, и USB-часть KKL кабеля.
+1. Вставьте штекер **USB-C** от **OTG Y-кабеля с доп. питанием** в порт **USB-C** платы **ESP32-S3 SuperMini**.
+2. В гнездо **USB-A** вставьте кабель KKL 409.1.
+3. На вход питания Y-кабеля подайте +5В от прикуривателя или повербанка — одновременно запитаются и ESP32-S3 SuperMini, и USB-часть KKL кабеля.
 
 ---
 
 ## 4. Вариант Б: Компактная сборка с пайкой (питание прямо от авто 12В)
 
-Удобно спрятать в небольшой пластиковый корпус или внутрь корпуса самого OBD-II адаптера (тогда никаких внешних проводов питания вообще не нужно):
+Удобно убрать всё в небольшой корпус рядом с OBD-II (никаких внешних зарядок не требуется):
 
-### Таблица соединений (Распиновка)
+### Таблица соединений
 
 | Откуда | Контакт / Цвет | Куда подключать | Примечание |
 |---|---|---|---|
-| **USB-A Female** (розетка для KKL) | Pin 1 — **VBUS** (Красный) | Пин **\`5V\`** на ESP32-S3 + выход **\`+5V\`** DC-DC | Питание USB-чипа KKL |
-| **USB-A Female** (розетка для KKL) | Pin 2 — **D-** (Белый) | Пин **\`GPIO19\`** на ESP32-S3 | USB Data Minus (USB_D-) |
-| **USB-A Female** (розетка для KKL) | Pin 3 — **D+** (Зелёный) | Пин **\`GPIO20\`** на ESP32-S3 | USB Data Plus (USB_D+) |
-| **USB-A Female** (розетка для KKL) | Pin 4 — **GND** (Чёрный) | Пин **\`GND\`** на ESP32-S3 + **\`GND\`** DC-DC | Общая земля |
-| **DC-DC 12В→5В** (вход IN+) | \`+12V IN\` | **OBD-II Pin 16** (+12В АКБ, красно-белый) | Через предохранитель 0.5–1А или штатно |
+| **USB-A Female** (розетка для KKL) | Pin 1 — **VBUS** (Красный) | Выход **\`+5.0V\`** DC-DC + пин **\`5V\`** SuperMini | Разрыв красного провода на OTG-хвосте! |
+| **USB-A Female** (розетка для KKL) | Pin 2 — **D-** (Белый) | Через штекер **USB-C OTG** → в порт **USB-C** платы (\`GPIO19\`) | На боковых пинах SuperMini его нет |
+| **USB-A Female** (розетка для KKL) | Pin 3 — **D+** (Зелёный) | Через штекер **USB-C OTG** → в порт **USB-C** платы (\`GPIO20\`) | На боковых пинах SuperMini его нет |
+| **USB-A Female** (розетка для KKL) | Pin 4 — **GND** (Чёрный) | Пин **\`GND\`** на SuperMini + **\`GND\`** DC-DC | Общая земля |
+| **DC-DC 12В→5В** (вход IN+) | \`+12V IN\` | **OBD-II Pin 16** (+12В АКБ, красно-белый) | Через предохранитель 0.5–1А |
 | **DC-DC 12В→5В** (вход IN-) | \`GND IN\` | **OBD-II Pin 4 / 5** (масса, коричневый) | Общая масса автомобиля |
-| **DC-DC 12В→5В** (выход OUT+) | \`+5.0V OUT\` | Пин **\`5V\`** на ESP32-S3 + USB Pin 1 | Сначала выставить ровно \`5.0V\` мультиметром! |
+| **DC-DC 12В→5В** (выход OUT+) | \`+5.0V OUT\` | Пин **\`5V\`** на SuperMini + USB-A Pin 1 (\`VBUS\`) | Выставить ровно \`5.00V\` мультиметром! |
 
 > **Внимание при настройке DC-DC (\`Mini360\` / \`LM2596\`)**:
-> Перед припаиванием к ESP32-S3 подайте 12В на вход DC-DC и подстроечным резистором выставьте на выходе ровно **5.00 В** (допустимо \`4.8–5.1 В\`). Не перепутайте с \`3V3\` пином платы — подача 5В на \`3V3\` выведет ESP32 из строя!
-
-> **Заметка о контактах USB-A Female** (если смотреть внутрь разъёма контактной планкой вниз):
-> Слева направо: **1 (+5V)** | **2 (D-)** | **3 (D+)** | **4 (GND)**.
-> Длина проводов от \`GPIO19\`/\`GPIO20\` до гнезда USB-A должна быть как можно короче (до 10–15 см), желательно свитой парой \`D+\` и \`D-\`.
+> Перед подключением к ESP32-S3 SuperMini подайте 12В на вход DC-DC и подстроечным резистором выставьте на выходе ровно **5.00 В** (допустимо \`4.85–5.10 В\`). Никогда не подавайте 5В на пин **\`3V3\`** — это выведет ESP32 из строя!
 
 ---
 
@@ -7103,75 +7145,44 @@ void loop() {
     filename: 'esp32/README.md',
     language: 'markdown',
     description: 'Инструкция по прошивке и подключению ESP32-S3 Wi-Fi моста к KKL кабелю',
-    content: `# ESP32-S3 Wi-Fi ↔ USB KKL Мост для Vento Diagnostic
+    content: `# ESP32-S3 SuperMini Wi-Fi ↔ USB KKL Мост для Vento Diagnostic
 
-Готовая прошивка, электрическая схема и пошаговая инструкция по сборке беспроводного диагностического адаптера **Wi-Fi (ESP32-S3) + USB KKL 409.1** для автомобиля **VW Vento 1995 1.8 ADZ (Bosch Mono-Motronic 1.2.3 + Иммобилайзер 1H0 953 257)**.
+Готовая прошивка, электрическая схема и пошаговая инструкция по прошивке и сборке беспроводного диагностического адаптера на плате **ESP32-S3 SuperMini + USB KKL 409.1** для автомобиля **VW Vento 1995 1.8 ADZ (Bosch Mono-Motronic 1.2.3 + Иммобилайзер 1H0 953 257)**.
 
 ## Состав папки \`esp32/\`
 
-- \`esp32_kkl_wifi_bridge/esp32_kkl_wifi_bridge.ino\` — прошивка для ESP32-S3 (встроенный USB Host OTG, поддержка чипов **FTDI FT232**, **CH340** и **CP2102**, микросекундный 5-бод старт \`200.0 мс/бит\`, точка доступа Wi-Fi + TCP сервер).
-- \`schematic.svg\` — векторная схема соединений (USB Host \`GPIO19/20\`, питание \`12V→5V\`, OBD-II и телефон).
-- \`WIRING_AND_ASSEMBLY.md\` — детальное руководство по компонентам, питанию VBUS и двум вариантам сборки (без пайки через OTG Y-кабель и компактный вариант в корпус с DC-DC 12В→5В).
+- [\`ESP32_S3_SUPERMINI_GUIDE.md\`](./ESP32_S3_SUPERMINI_GUIDE.md) — **полное руководство для ESP32-S3 SuperMini**: распиновка, детальная методика прошивки (\`BOOT+RST\`, настройки Arduino IDE), схемы подключения и поиск неисправностей.
+- [\`esp32_kkl_wifi_bridge/esp32_kkl_wifi_bridge.ino\`](./esp32_kkl_wifi_bridge/esp32_kkl_wifi_bridge.ino) — прошивка для ESP32-S3 SuperMini (встроенный USB Host OTG, поддержка **FTDI FT232**, **CH340** и **CP2102**, микросекундный 5-бод старт \`200.0 мс/бит\`, Wi-Fi точка доступа \`192.168.4.1:3333\`).
+- [\`schematic.svg\`](./schematic.svg) — векторная схема подключения ESP32-S3 SuperMini (порт USB-C OTG, инжекция +5В VBUS, DC-DC \`12В→5В\`, OBD-II и Android/магнитола 7").
+- [\`WIRING_AND_ASSEMBLY.md\`](./WIRING_AND_ASSEMBLY.md) — краткая памятка по вариантам сборки.
 
 ---
 
-## Шаг 1. Подготовка и прошивка в Arduino IDE
+## Быстрый старт для ESP32-S3 SuperMini
 
-1. Установите **Arduino IDE 2.x** и добавьте поддержку плат ESP32 (в *File → Preferences → Additional Boards Manager URLs* вставьте \`https://espressif.github.io/arduino-esp32/package_esp32_index.json\`, затем установите пакет **esp32** от Espressif Systems версии \`2.0.14+\` или \`3.x\` в *Boards Manager*).
-2. Откройте файл \`esp32/esp32_kkl_wifi_bridge/esp32_kkl_wifi_bridge.ino\`.
-3. Подключите плату **ESP32-S3** к компьютеру кабелем в разъём **\`UART\` / \`COM\`** (не \`USB/OTG\`!).
-4. Выберите в меню **Tools (Инструменты)** следующие параметры:
-   - **Board**: \`ESP32S3 Dev Module\`
-   - **USB Mode**: **\`Hardware CDC and JTAG\`** *(обязательно! иначе порт USB-OTG не сможет работать в режиме USB Host)*
-   - **USB CDC On Boot**: \`Disabled\`
-   - **Flash Size**: \`8MB (64Mb)\` или \`16MB (128Mb)\` (в зависимости от вашей платы)
-   - **Port**: выберите COM-порт (CP210x / CH343 платы)
-5. Нажмите **Upload (Загрузить)**. Дождитесь надписи \`Hard resetting via RTS pin...\`.
+1. **Прошивка в Arduino IDE 2.x**:
+   - Установите пакет плат **esp32** от Espressif Systems (\`2.0.14+\` или \`3.x\`).
+   - Откройте \`esp32/esp32_kkl_wifi_bridge/esp32_kkl_wifi_bridge.ino\`.
+   - Зажмите **\`BOOT\`**, нажмите и отпустите **\`RST\`**, отпустите **\`BOOT\`** — плата появится как COM-порт.
+   - Настройки **Tools (Инструменты)**:
+     - **Board**: \`ESP32S3 Dev Module\`
+     - **USB Mode**: \`Hardware CDC and JTAG\`
+     - **USB CDC On Boot**: **\`Disabled\`** *(обязательно!)*
+     - **Flash Size**: **\`4MB (32Mb)\`**
+     - **Flash Mode**: \`QIO 80MHz\` (или \`DIO 80MHz\`)
+     - **PSRAM**: **\`Disabled\`**
+   - Нажмите **Upload**, после загрузки нажмите **\`RST\`** на плате.
 
-> **Проверка после прошивки**:
-> Откройте *Serial Monitor* на скорости **115200 бод**. Вы должны увидеть:
-> \`\`\`text
-> === VENTO KWP1281 ESP32-S3 WI-FI BRIDGE ===
-> Точка доступа запущена: SSID=VENTO-KKL-WIFI PASS=ventokkl
-> IP адрес моста: 192.168.4.1
-> TCP сервер KWP1281 слушает порт 3333
-> \`\`\`
-> Когда вы подключите USB KKL кабель к USB-Host (\`GPIO19/20\`), в мониторе порта появится:
-> \`USB KKL подключён! VID=0x0403 PID=0x6001 (chip=1)\` (для FTDI) или \`VID=0x1A86\` (для CH340).
+2. **Подключение USB KKL кабеля**:
+   - На ESP32-S3 SuperMini контакты \`GPIO19\`/\`GPIO20\` выведены **только в порт USB-C**, а диод защиты не пропускает питание \`+5В\` с пина \`5V\` обратно в гнездо USB-C.
+   - Поэтому подключайте KKL кабель либо через **USB-C OTG Y-кабель с доп. питанием +5В** (без пайки), либо через короткий OTG-переходник с подачей \`+5.0В\` от DC-DC (\`12В → 5В\`) одновременно на пин \`5V\` платы и на контакт \`+5V (VBUS)\` кабеля KKL.
 
----
+3. **Подключение в Vento Diagnostic**:
+   - Подключитесь к Wi-Fi сети **\`VENTO-KKL-WIFI\`** (пароль: **\`ventokkl\`**).
+   - В приложении нажмите на иконку **шестерёнки (⚙)** вверху справа → выберите **\`WI-FI (ESP32)\`** (\`192.168.4.1 : 3333\`) → **\`СОХРАНИТЬ\`**.
+   - Выберите блок **\`ДВИГАТЕЛЬ (01)\`** или **\`ИММОБИЛАЙЗЕР (25)\`** и нажмите **\`ПОДКЛЮЧИТЬ ЭБУ\`**.
 
-## Шаг 2. Аппаратная сборка
-
-Подробная распиновка и два варианта подключения описаны в [\`WIRING_AND_ASSEMBLY.md\`](./WIRING_AND_ASSEMBLY.md) и показаны на [\`schematic.svg\`](./schematic.svg):
-- **Кратко**: \`USB D-\` → \`GPIO19\`, \`USB D+\` → \`GPIO20\`, \`USB +5V (VBUS)\` → \`5V\`, \`USB GND\` → \`GND\`.
-- Убедитесь, что при подключении KKL-кабеля на нём светится светодиод (при поданном питании 5В на USB-шину и +12В на OBD-II).
-
----
-
-## Шаг 3. Подключение к автомобилю и телефону
-
-1. Вставьте KKL кабель в диагностический разъём **OBD-II** автомобиля VW Vento и включите зажигание (приборная панель горит).
-2. Подайте питание 5В на собранный модуль ESP32-S3 (от DC-DC \`12V→5V\` или от повербанка / прикуривателя).
-3. На смартфоне откройте настройки Wi-Fi и подключитесь к сети:
-   - **Имя сети (SSID)**: \`VENTO-KKL-WIFI\`
-   - **Пароль**: \`ventokkl\`
-   - *(Если Android предупредит «Нет доступа к интернету», нажмите «Остаться в этой сети»!)*
-4. Откройте приложение **Vento Diagnostic** на телефоне.
-5. Выберите вкладку **\`ДВИГАТЕЛЬ (01)\`** или **\`ИММОБИЛАЙЗЕР (25)\`**.
-6. Нажмите кнопку **\`WI-FI (ESP32)\`** (проверьте адрес \`192.168.4.1\`, порт \`3333\`).
-7. Нажмите **\`ПОДКЛЮЧИТЬ ЭБУ\`**.
-
----
-
-## Шаг 4. Поиск и устранение неисправностей
-
-| Симптом | Причина | Решение |
-|---|---|---|
-| В приложении пишет **«ESP32: USB KKL не подключён»** | На USB KKL не подано +5В VBUS или перепутаны \`D+\`/\`D-\` | Проверьте +5В на Pin 1 разъёма USB-A (при использовании \`USB/OTG\` на DevKitC нужен OTG Y-кабель с доп. питанием). Поменяйте местами \`GPIO19\` (D-) и \`GPIO20\` (D+), если припаивали сами. |
-| Телефон не подключается к \`192.168.4.1:3333\` | На телефоне включён мобильный интернет поверх Wi-Fi без интернета | Подтвердите на телефоне «Использовать сеть без интернета» или временно отключите мобильную передачу данных (4G) на время диагностики. |
-| Пишет **«Блок не отвечает»**, но USB KKL определился | Выключено зажигание или нет контакта K-Line (Pin 7) | Проверьте зажигание, светодиод на KKL от +12В авто и контакт K-Line в колодке. Для иммобилайзера проверьте целостность серого провода W-Line. |
-| Ошибка компиляции \`usb_host_install\` в Arduino IDE | Неверно выбрана плата или режим USB | Убедитесь, что выбрана именно **ESP32S3 Dev Module** (не ESP32 Dev Module) и \`USB Mode: Hardware CDC and JTAG\`. |
+Подробная инструкция и все схемы приведены в [\`ESP32_S3_SUPERMINI_GUIDE.md\`](./ESP32_S3_SUPERMINI_GUIDE.md).
 `
   },
   {
@@ -9245,6 +9256,212 @@ void loop() {
         android:color="#334155" />
     <corners android:radius="8dp" />
 </shape>
+`
+  },
+  {
+    path: 'esp32/ESP32_S3_SUPERMINI_GUIDE.md',
+    filename: 'ESP32_S3_SUPERMINI_GUIDE.md',
+    language: 'markdown',
+    description: 'Детальное описание ESP32-S3 SuperMini, методика прошивки и схема подключения',
+    content: `# ESP32-S3 SuperMini: Детальное описание, методика прошивки и схема подключения
+
+Полное руководство по прошивке, питанию и сборке беспроводного диагностического моста **Wi-Fi (ESP32-S3 SuperMini) ↔ USB KKL 409.1** для автомобиля **VW Vento 1995 (1.8 ADZ, ЭБУ Mono-Motronic 1.2.3 + Иммобилайзер 1H0 953 257)** и работы с Android-приложением **Vento Diagnostic** (смартфон или 7" автомагнитола).
+
+> Прошивка находится в [\`esp32_kkl_wifi_bridge/esp32_kkl_wifi_bridge.ino\`](./esp32_kkl_wifi_bridge/esp32_kkl_wifi_bridge.ino), векторная схема соединений — в [\`schematic.svg\`](./schematic.svg).
+
+---
+
+## 1. Аппаратные особенности платы ESP32-S3 SuperMini
+
+Перед сборкой важно учитывать **три ключевые особенности** именно платы **ESP32-S3 SuperMini** (по сравнению с полноразмерной DevKitC-1):
+
+1. **На плате только ОДИН разъём USB-C (нет отдельного порта UART/COM)**  
+   Встроенный порт **USB-C** подключён напрямую к линиям **\`GPIO19 (USB D-)\`** и **\`GPIO20 (USB D+)\`** кристалла ESP32-S3.  
+   > **Важно:** на боковых гребёнках (пинах) платы **ESP32-S3 SuperMini** контакты \`GPIO19\` и \`GPIO20\` **НЕ выведены**! Подключение USB KKL кабеля выполняется через сам разъём **USB-C** платы (через OTG Y-кабель или штекер USB-C OTG).
+
+2. **Диод защиты от обратного тока на шине \`5V\` ↔ \`USB-C VBUS\`**  
+   Если подать питание \`+5В\` только на боковой пин **\`5V\`**, напряжение **НЕ выйдет наружу** через гнездо USB-C на подключённый KKL-кабель (светодиод на KKL не загорится, чип FT232/CH340 не запустится).  
+   Поэтому \`+5В\` обязательно нужно подавать **на линию \`VBUS\` разъёма USB KKL кабеля** (через Y-разветвитель или параллельно от преобразователя \`12В → 5В\` одновременно на \`5V\` платы и на \`Pin 1\` розетки USB-A).
+
+3. **После прошивки COM-порт платы в Windows исчезает — это норма**  
+   Так как прошивка переводит единственный порт USB-C в режим **USB Host** (чтобы управлять кабелем KKL), после запуска кода плата больше не определяется компьютером как COM-порт.  
+   Для **повторной перепрошивки** необходимо вручную перевести плату в режим загрузчика кнопками **\`BOOT\` + \`RST\`** (см. шаг 2.4 ниже).
+
+### Распиновка контактов ESP32-S3 SuperMini (вид сверху, USB-C сверху)
+
+\`\`\`text
+                ┌────[ USB-C (GPIO19/20) ]────┐
+                │   [BOOT]          [RST]     │
+    GPIO 0  (0) │ o                         o │ 5V   (вход питания +5В)
+    GPIO 1  (1) │ o                         o │ GND  (общая земля)
+    GPIO 2  (2) │ o                         o │ 3V3  (выход 3.3В, 5В НЕ ПОДАВАТЬ!)
+    GPIO 3  (3) │ o                         o │ GPIO 43 (UART0 TX — отладка 115200)
+    GPIO 4  (4) │ o      ESP32-S3           o │ GPIO 44 (UART0 RX — отладка 115200)
+    GPIO 5  (5) │ o      SuperMini          o │ GPIO 13
+    GPIO 6  (6) │ o                         o │ GPIO 12
+    GPIO 7  (7) │ o                         o │ GPIO 11
+    GPIO 8  (8) │ o                         o │ GPIO 10
+    GPIO 9  (9) │ o                         o │ GPIO 9 / RGB LED (GPIO48 на плате)
+                └─────────────────────────────┘
+   * GPIO19 (D-) и GPIO20 (D+) разведены ТОЛЬКО внутри на разъём USB-C!
+\`\`\`
+
+---
+
+## 2. Методика прошивки ESP32-S3 SuperMini (Arduino IDE 2.x)
+
+### Шаг 2.1. Установка среды и ядра ESP32
+1. Скачайте и установите **Arduino IDE 2.x** с официального сайта \`arduino.cc\`.
+2. Откройте **File → Preferences** (*Файл → Настройки*).
+3. В поле **Additional Boards Manager URLs** (*Дополнительные ссылки для Менеджера плат*) вставьте:
+   \`\`\`text
+   https://espressif.github.io/arduino-esp32/package_esp32_index.json
+   \`\`\`
+4. Откройте **Tools → Board → Boards Manager** (*Инструменты → Плата → Менеджер плат*), найдите **\`esp32\`** от **Espressif Systems** и установите актуальную версию (**\`2.0.14+\`** или **\`3.x\`**).
+5. Дополнительные библиотеки устанавливать **НЕ нужно** — скетч использует только встроенные модули \`WiFi.h\`, \`esp_timer.h\` и \`usb/usb_host.h\`.
+
+### Шаг 2.2. Вход платы в режим прошивки (Bootloader)
+1. Подключите **ESP32-S3 SuperMini** к компьютеру обычным кабелем **USB-C ↔ USB-A** (с передачей данных, не только для зарядки!).
+2. Если плата новая или уже прошита прошивкой USB Host, переведите её в режим загрузчика:
+   - Зажмите и **удерживайте кнопку \`BOOT\`** на плате ESP32-S3 SuperMini.
+   - Кратко нажмите и отпустите кнопку **\`RST\`** (Reset), **не отпуская \`BOOT\`** *(либо удерживайте \`BOOT\` в момент втыкания кабеля USB-C в ПК)*.
+   - Через 1 секунду отпустите кнопку **\`BOOT\`**.
+3. В Windows (в *Диспетчере устройств*) появится устройство **\`USB JTAG/serial debug unit\`** и новый **\`COM\`-порт**.
+
+### Шаг 2.3. Обязательные настройки в меню Tools (Инструменты)
+
+Откройте файл **\`esp32/esp32_kkl_wifi_bridge/esp32_kkl_wifi_bridge.ino\`** и выставите параметры **строго по таблице**:
+
+| Параметр в меню Tools | Значение для ESP32-S3 SuperMini | Почему это важно |
+|---|---|---|
+| **Board** | \`ESP32S3 Dev Module\` | Активирует архитектуру ESP32-S3 с USB Host |
+| **USB Mode** | **\`Hardware CDC and JTAG\`** | Не занимает контроллер USB-OTG под эмулятор Serial |
+| **USB CDC On Boot** | **\`Disabled\`** *(ОБЯЗАТЕЛЬНО!)* | При \`Enabled\` ядро Arduino блокирует USB PHY и \`usb_host_install()\` не запустится |
+| **Flash Size** | **\`4MB (32Mb)\`** | Стандартный объём памяти ESP32-S3 SuperMini |
+| **Flash Mode** | \`QIO 80MHz\` *(или \`DIO 80MHz\`)* | Если после прошивки плата циклически перезагружается — смените на \`DIO 80MHz\` |
+| **PSRAM** | **\`Disabled\`** | Скетчу PSRAM не нужен; защищает от сбоя на платах без PSRAM / Quad-PSRAM |
+| **Partition Scheme** | \`Default 4MB with spiffs\` | Штатная таблица разделов под 4 МБ Flash |
+| **Upload Speed** | \`921600\` (или \`460800\`) | Скорость записи прошивки |
+| **Port** | Ваш \`COMx\` порт платы | Появляется в режиме загрузчика |
+
+### Шаг 2.4. Загрузка прошивки и проверка
+1. Нажмите кнопку **Upload (→ Загрузить)** в Arduino IDE.
+2. Дождитесь завершения компиляции и надписи:
+   \`Hash of data verified. Leaving... Hard resetting via RTS pin...\`
+3. **Нажмите кнопку \`RST\` на плате SuperMini** (или переподключите питание), чтобы плата вышла из режима загрузчика и запустила прошивку.
+4. **Как проверить без кабеля (по Wi-Fi)**:
+   Через 2–3 секунды на смартфоне или ноутбуке в списке Wi-Fi появится сеть:
+   - **SSID:** \`VENTO-KKL-WIFI\`
+   - **Пароль:** \`ventokkl\`
+5. *(Опционально) Отладочный лог через UART0*:  
+   Если нужен Serial-монитор на ПК после старта USB Host, подключите внешний USB-TTL адаптер к пинам **\`GPIO43 (TX → RX адаптера)\`**, **\`GPIO44 (RX → TX адаптера)\`** и **\`GND\`** на скорости **115200 бод**. Там вы увидите сообщения:
+   \`\`\`text
+   === VENTO KWP1281 ESP32-S3 SUPERMINI WI-FI BRIDGE ===
+   Точка доступа запущена: SSID=VENTO-KKL-WIFI PASS=ventokkl
+   IP адрес моста: 192.168.4.1
+   TCP сервер KWP1281 слушает порт 3333
+   USB KKL подключён! VID=0x0403 PID=0x6001 (chip=1)
+   \`\`\`
+
+---
+
+## 3. Необходимые компоненты для сборки
+
+| Компонент | Описание |
+|---|---|
+| **ESP32-S3 SuperMini** | Прошитая скетчем \`esp32_kkl_wifi_bridge.ino\` |
+| **Кабель USB KKL 409.1** | Синий (или чёрный) VAG-COM KKL на чипе **FTDI FT232RL/RQ**, **CH340** или **CP2102** |
+| **Питание +5В (выберите вариант)** | **Вариант А:** USB-C OTG Y-кабель с хвостом доп. питания + повербанк/прикуриватель 5В.<br>**Вариант Б:** DC-DC понижающий модуль \`12В → 5.0В\` (\`Mini360\` или \`LM2596\`) + кабель/штекер USB-C OTG и розетка USB-A Female |
+| **Переходник VAG 2x2 → OBD-II** | Только для ранних VW Vento (до ~1994 г.) с двумя 2-пиновыми разъёмами возле пепельницы |
+
+---
+
+## 4. Схема подключения (два варианта сборки)
+
+> Векторная схема в графическом виде: [\`schematic.svg\`](./schematic.svg).
+
+### Вариант А: Без пайки — через USB-C OTG Y-разветвитель (рекомендуется для быстрого старта)
+
+Вы просто соединяете готовые разъёмы — никаких паяльных работ не требуется:
+
+\`\`\`text
+[Прикуриватель 5В / Повербанк] ──(USB-A питание +5В)──┐
+                                                      ├──► [USB-C OTG Y-кабель] ──► Разъём [USB-C] на ESP32-S3 SuperMini
+[Кабель USB KKL 409.1] ──────────(USB-A папа)─────────┘                                         │
+        │                                                                                 Wi-Fi 2.4 ГГц
+        ▼ (OBD-II 16-pin / 2x2)                                                        VENTO-KKL-WIFI (192.168.4.1:3333)
+[VW Vento 1995: Pin 7 K-Line, Pin 16 +12V, Pin 4/5 GND]                                         ▼
+                                                                                     [Телефон / Магнитола 7"]
+\`\`\`
+
+**Порядок подключения:**
+1. Вставьте штекер **USB-C** от OTG Y-кабеля в порт **USB-C** платы **ESP32-S3 SuperMini**.
+2. В гнездо **USB-A (OTG/Data)** вставьте диагностический кабель **USB KKL 409.1**.
+3. Хвост питания Y-кабеля подключите к адаптеру 5В в прикуривателе или повербанку (не менее \`5В / 0.5А\`).
+4. Вставьте разъём OBD-II KKL кабеля в диагностическую колодку VW Vento. Светодиод на KKL кабеле должен загореться!
+
+---
+
+### Вариант Б: Компактная сборка с питанием от OBD-II 12В (без повербанка и прикуривателя)
+
+Этот вариант полностью автономен: весь адаптер питается от штатного **\`+12В\` (Pin 16)** разъёма OBD-II автомобиля через компактный преобразователь \`12В → 5.0В\` (\`Mini360\`).
+
+\`\`\`text
+  OBD-II АВТОМОБИЛЯ                DC-DC 12В → 5.0В                РАЗЪЁМ USB-A (KKL)          ESP32-S3 SuperMini
+ ┌──────────────────┐            ┌──────────────────┐            ┌────────────────────┐        ┌───────────────────┐
+ │ Pin 16 (+12V) ───┼───────────►│ IN+         OUT+ ├─────┬─────►│ Pin 1 (+5V, красн.)│        │                   │
+ │                  │            │     Mini360      │     └─────►├────────────────────┼────────► 5V (пин питания)  │
+ │ Pin 4/5 (GND) ───┼───────────►│ IN-         OUT- ├─────┬─────►│ Pin 4 (GND, чёрн.) │        │                   │
+ │                  │            └──────────────────┘     └─────►├────────────────────┼────────► GND (общая земля) │
+ │ Pin 7 (K-Line) ──┼──► в KKL                                   │                    │        │                   │
+ └──────────────────┘                                            │ Pin 2 (D-, белый)  ├────────► USB-C D- (GPIO19) │
+                                                                 │ Pin 3 (D+, зелён.) ├────────► USB-C D+ (GPIO20) │
+                                                                 └────────────────────┘        └───────────────────┘
+\`\`\`
+
+**Критически важные правила для Варианта Б:**
+1. **Сначала настройте DC-DC мультиметром!** Подайте на вход \`IN+/IN-\` 12В и подстроечным резистором установите на выходе ровно **\`5.00 В\`** (допустимо \`4.85–5.10 В\`) ДО подключения платы ESP32-S3 SuperMini.
+2. **Не подключайте +5В на контакт \`3V3\`!** Питание 5В подаётся только на пин **\`5V\`** (или на контакт \`VBUS\` USB-C).
+3. **Питание \`+5В\` должно идти в ДВЕ точки**:
+   - на пин **\`5V\`** платы ESP32-S3 SuperMini;
+   - на контакт **Pin 1 (\`VBUS\` красный)** розетки USB-A (куда вставляется KKL кабель).
+4. **Линии данных \`D-\` и \`D+\`** подключаются к единственному порту **USB-C** платы SuperMini (через короткий кабель-переходник USB-C OTG: красный провод питания разрезается со стороны USB-A мамы и подключается к выходу \`+5.0V\` DC-DC, а белый \`D-\`, зелёный \`D+\` и чёрный \`GND\` остаются соединёнными с USB-C штекером!).
+5. Если вы вскрываете кабель USB-C OTG / паяете провода: оставляйте длину проводников \`D+\`/\`D-\` не длиннее 10–15 см и скрутите их между собой витой парой.
+
+---
+
+## 5. Проверка распиновки диагностического разъёма VW Vento 1995
+
+- **Разъём OBD-II (16-pin)** — находится справа от пепельницы под сдвижной пластиковой крышкой:
+  - **Pin 4, 5**: Масса (\`GND\`, коричневый провод)
+  - **Pin 7**: Линия диагностики **\`K-Line\`** (серо-белый провод — сюда выходят и ЭБУ двигателя \`0x01\`, и Иммобилайзер \`0x25\`)
+  - **Pin 16**: Питание \`+12V\` (красно-белый провод)
+- **Разъём VAG 2x2** (ранние Vento):
+  - **Чёрная фишка**: \`-\` масса, \`+\` питание +12V
+  - **Белая фишка**: \`K\` (K-Line), \`L\` (на Mono-Motronic 1.2.3 обычно не используется)
+
+---
+
+## 6. Подключение в приложении Vento Diagnostic
+
+1. Включите зажигание автомобиля (приборная панель светится).
+2. На смартфоне или 7" автомагнитоле подключитесь к Wi-Fi сети **\`VENTO-KKL-WIFI\`** (пароль: **\`ventokkl\`**).  
+   *Если Android сообщит «Подключено без доступа к интернету» — обязательно подтвердите **«Остаться в сети» / «Использовать»**.*
+3. Запустите **Vento Diagnostic** → нажмите иконку **шестерёнки (⚙)** в правом верхнем углу.
+4. Выберите способ подключения **\`WI-FI (ESP32)\`**, оставьте IP **\`192.168.4.1\`** и порт **\`3333\`**, нажмите **\`СОХРАНИТЬ\`**.
+5. Выберите блок **\`ДВИГАТЕЛЬ (01)\`** или **\`ИММОБИЛАЙЗЕР (25)\`** и нажмите **\`ПОДКЛЮЧИТЬ ЭБУ\`**.
+
+---
+
+## 7. Частые проблемы и их решение
+
+| Симптом | Причина | Как исправить |
+|---|---|---|
+| **Плата не видится как COM-порт при повторной прошивке** | Запущена прошивка USB Host, и порт USB-C занят режимом хоста | Зажмите **\`BOOT\`**, нажмите **\`RST\`**, отпустите **\`BOOT\`** — плата войдёт в загрузчик и появится COM-порт |
+| **После прошивки плата уходит в перезагрузку / нет сети \`VENTO-KKL-WIFI\`** | Неверно выбраны \`Flash Size\`, \`PSRAM\` или \`USB CDC On Boot = Enabled\` | Перепрошейте с параметрами: \`Flash Size: 4MB\`, \`PSRAM: Disabled\`, \`USB CDC On Boot: Disabled\`, \`USB Mode: Hardware CDC and JTAG\` |
+| **Приложение пишет \`ESP32: USB KKL не подключён\`** | KKL кабель не получает питание \`+5В\` через USB-C (защитный диод SuperMini) или перепутаны \`D+\`/\`D-\` | Используйте USB-C OTG **Y-кабель** с доп. питанием или подайте +5.0В от DC-DC напрямую на \`Pin 1\` розетки USB-A. Проверьте, что кабель поддерживает данные OTG (а не только зарядку) |
+| **Телефон не подключается к \`192.168.4.1:3333\`** | Мобильный интернет 4G/LTE перехватывает трафик локальной Wi-Fi сети | Нажмите «Использовать сеть без интернета» во всплывающем окне Android или временно отключите мобильную передачу данных |
+| **Пишет \`Блок не отвечает\`, но USB KKL определился** | Выключено зажигание или нет контакта на \`Pin 7 (K-Line)\` | Включите зажигание, проверьте светодиод на кабеле KKL (+12В на Pin 16) и целостность провода K-Line / W-Line иммобилайзера |
 `
   }
 ];

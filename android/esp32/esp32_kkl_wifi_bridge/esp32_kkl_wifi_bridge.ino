@@ -1,24 +1,30 @@
 /*
- * VAG KWP1281 Wi-Fi <-> USB KKL Bridge для ESP32-S3 (Native USB Host OTG)
- * Совместим с Android-приложением "Vento Diagnostic" (VW Vento 1995 1.8 ADZ / Mono-Motronic 1.2.3)
+ * VAG KWP1281 Wi-Fi <-> USB KKL Bridge для ESP32-S3 SuperMini (Native USB Host OTG)
+ * Совместим с Android-приложением "Vento Diagnostic" (VW Vento 1995 1.8 ADZ / Mono-Motronic 1.2.3 + Immo)
  *
- * Аппаратная часть:
- *   Плата: ESP32-S3 (со встроенным USB OTG Host, например ESP32-S3-DevKitC-1 / N16R8)
- *   Кабель: KKL VAG-COM 409.1 USB (FTDI FT232RL/RQ, WCH CH340, Silicon Labs CP2102)
- *   Пины USB Host внутри ESP32-S3:
- *     - GPIO19 -> USB D- (Белый провод USB)
- *     - GPIO20 -> USB D+ (Зелёный провод USB)
- *     - 5V     -> USB VBUS +5V (Красный провод USB — обязателен для питания чипа FT232/CH340!)
- *     - GND    -> USB GND (Чёрный провод USB)
+ * Особенности платы ESP32-S3 SuperMini:
+ *   1. На плате ТОЛЬКО ОДИН разъём USB-C, подключённый напрямую к GPIO19 (D-) и GPIO20 (D+).
+ *      Пины GPIO19/GPIO20 НЕ выведены на боковые гребёнки платы!
+ *   2. Подключайте USB KKL кабель к порту USB-C платы через:
+ *      - USB-C OTG Y-кабель с дополнительным питанием +5В (без пайки), ЛИБО
+ *      - USB-C OTG переходник с подачей +5В от DC-DC (12В -> 5.0В) на VBUS кабеля и на пин 5V платы.
+ *      (Защитный диод на SuperMini не пускает ток с пина 5V обратно наружу на гнездо USB-C!)
+ *   3. Для ПОВТОРНОЙ прошивки зажмите кнопку BOOT, нажмите и отпустите RST, затем отпустите BOOT
+ *      (после старта USB Host порт USB-C переходит в режим хоста и COM-порт в ОС скрывается).
+ *   4. Отладочная консоль Serial выводится на пины UART0: TX = GPIO43, RX = GPIO44 (115200 бод).
  *
- * Настройки Arduino IDE (инструменты):
- *   Board: "ESP32S3 Dev Module"
- *   USB Mode: "Hardware CDC and JTAG" (чтобы порт USB-OTG был свободен для режима Host)
- *   USB CDC On Boot: "Disabled" (логи выводятся на порт UART0 / COM)
+ * Обязательные настройки в Arduino IDE (Tools / Инструменты) для ESP32-S3 SuperMini:
+ *   - Board:             "ESP32S3 Dev Module"
+ *   - USB Mode:          "Hardware CDC and JTAG"
+ *   - USB CDC On Boot:   "Disabled"  <-- КРИТИЧНО! Иначе USB Host не запустится
+ *   - Flash Size:        "4MB (32Mb)"
+ *   - Flash Mode:        "QIO 80MHz" (если не запускается на вашем экземпляре — выберите "DIO 80MHz")
+ *   - PSRAM:             "Disabled"  (защита от циклической перезагрузки на разных ревизиях SuperMini)
+ *   - Partition Scheme:  "Default 4MB with spiffs"
  *
- * Подключение со смартфона:
+ * Подключение со смартфона / 7" Android автомагнитолы:
  *   Wi-Fi сеть (Точка доступа ESP32): SSID = "VENTO-KKL-WIFI", Пароль = "ventokkl"
- *   TCP Адрес: 192.168.4.1, Порт: 3333
+ *   В приложении (шестерёнка вверху справа -> WI-FI ESP32): IP = 192.168.4.1, Порт = 3333
  */
 
 #include <WiFi.h>
@@ -30,7 +36,7 @@ static const char* AP_SSID = "VENTO-KKL-WIFI";
 static const char* AP_PASS = "ventokkl";
 static const uint16_t TCP_PORT = 3333;
 
-// При необходимости подключения к домашнему роутеру укажите данные ниже:
+// При необходимости подключения к внешнему роутеру укажите данные ниже:
 static const bool USE_STA_WIFI = false;
 static const char* STA_SSID = "YOUR_ROUTER_SSID";
 static const char* STA_PASS = "YOUR_ROUTER_PASS";
@@ -254,6 +260,8 @@ static void kklPurgeBuffers() {
   if (chipType == CHIP_FTDI) {
     sendControlTransfer(0x40, 0x00, 0x0001, 0x0001); // Purge RX
     sendControlTransfer(0x40, 0x00, 0x0002, 0x0001); // Purge TX
+  } else if (chipType == CHIP_CP210X) {
+    sendControlTransfer(0x41, 0x12, 0x000F, 0x0000); // Purge TX/RX FIFOs
   }
 }
 
@@ -286,23 +294,26 @@ static bool execute5BaudInit(uint8_t address, uint16_t targetBaud) {
   kklInitUart(targetBaud);
   kklSetBreak(false); // Idle HIGH (12В на K-Line)
   delay(250);
+  if (!usbDeviceReady) return false;
 
   const int64_t BIT_US = 200000LL; // 200.0 мс
   int64_t tStart = esp_timer_get_time();
 
-  auto waitDeadline = [&](int stepIndex) {
+  auto waitDeadline = [&](int stepIndex) -> bool {
     int64_t deadline = tStart + (stepIndex * BIT_US);
     while (esp_timer_get_time() < deadline) {
+      if (!usbDeviceReady) return false;
       int64_t remMs = (deadline - esp_timer_get_time()) / 1000LL;
       if (remMs > 8) {
         delay((uint32_t)(remMs - 4));
       }
     }
+    return usbDeviceReady;
   };
 
   // 1. Старт-бит: LOW (Break ON)
   kklSetBreak(true);
-  waitDeadline(1);
+  if (!waitDeadline(1)) return false;
 
   // 2..8. 7 бит адреса (LSB first, 7O1)
   uint8_t parity = 0;
@@ -310,20 +321,21 @@ static bool execute5BaudInit(uint8_t address, uint16_t targetBaud) {
     uint8_t bit = (address >> i) & 0x01;
     parity ^= bit;
     kklSetBreak(bit == 0);
-    waitDeadline(2 + i);
+    if (!waitDeadline(2 + i)) return false;
   }
 
   // 9. Бит нечётности (Odd parity)
   uint8_t parityBit = (parity != 0) ? 0 : 1;
   kklSetBreak(parityBit == 0);
-  waitDeadline(9);
+  if (!waitDeadline(9)) return false;
 
   // 10. Стоп-бит: HIGH (Break OFF)
   kklSetBreak(false);
-  waitDeadline(10);
+  if (!waitDeadline(10)) return false;
 
   // 11. Пауза 25 мс и переключение в штатный режим 8N1
   delay(25);
+  if (!usbDeviceReady) return false;
   kklInitUart(targetBaud);
   kklPurgeBuffers();
   return true;
@@ -336,9 +348,26 @@ static void closeCurrentUsbDevice() {
   usbVid = 0;
   usbPid = 0;
   if (usbDevHandle != nullptr) {
+    if (epInAddr != 0) {
+      usb_host_endpoint_halt(usbDevHandle, epInAddr);
+      usb_host_endpoint_flush(usbDevHandle, epInAddr);
+    }
+    if (epOutAddr != 0) {
+      usb_host_endpoint_halt(usbDevHandle, epOutAddr);
+      usb_host_endpoint_flush(usbDevHandle, epOutAddr);
+    }
     usb_host_interface_release(usbClientHandle, usbDevHandle, claimedIface);
     usb_host_device_close(usbClientHandle, usbDevHandle);
     usbDevHandle = nullptr;
+  }
+  epInAddr = 0;
+  epOutAddr = 0;
+  if (rxTransfer) {
+    usb_host_transfer_free(rxTransfer);
+    rxTransfer = nullptr;
+  }
+  if (txSem) {
+    xSemaphoreGive(txSem);
   }
 }
 
@@ -418,10 +447,6 @@ static void openNewUsbDevice(uint8_t devAddr) {
   kklPurgeBuffers();
   usbDeviceReady = true;
 
-  if (rxTransfer) {
-    usb_host_transfer_free(rxTransfer);
-    rxTransfer = nullptr;
-  }
   if (usb_host_transfer_alloc(epInMps, 0, &rxTransfer) == ESP_OK) {
     rxTransfer->device_handle = usbDevHandle;
     rxTransfer->bEndpointAddress = epInAddr;
@@ -576,7 +601,8 @@ static void handleIncomingTcpCommands() {
 
 void setup() {
   Serial.begin(115200);
-  Serial.println("\n=== VENTO KWP1281 ESP32-S3 WI-FI BRIDGE ===");
+  delay(200);
+  Serial.println("\n=== VENTO KWP1281 ESP32-S3 SUPERMINI WI-FI BRIDGE ===");
 
   ctrlSem = xSemaphoreCreateBinary();
   txSem = xSemaphoreCreateBinary();
@@ -586,13 +612,15 @@ void setup() {
     .skip_phy_setup = false,
     .intr_flags = ESP_INTR_FLAG_LEVEL1
   };
-  ESP_ERROR_CHECK(usb_host_install(&hostCfg));
-
-  ESP_ERROR_CHECK(usb_host_transfer_alloc(64, 0, &ctrlTransfer));
-  ESP_ERROR_CHECK(usb_host_transfer_alloc(256, 0, &txTransfer));
-
-  xTaskCreatePinnedToCore(usbHostLibTask, "usb_host_lib", 4096, nullptr, 5, nullptr, 0);
-  xTaskCreatePinnedToCore(usbClientTask, "usb_client", 4096, nullptr, 5, nullptr, 0);
+  esp_err_t hostErr = usb_host_install(&hostCfg);
+  if (hostErr != ESP_OK) {
+    Serial.printf("ОШИБКА usb_host_install (0x%x)! Проверьте USB CDC On Boot = Disabled!\n", (int)hostErr);
+  } else {
+    ESP_ERROR_CHECK(usb_host_transfer_alloc(64, 0, &ctrlTransfer));
+    ESP_ERROR_CHECK(usb_host_transfer_alloc(256, 0, &txTransfer));
+    xTaskCreatePinnedToCore(usbHostLibTask, "usb_host_lib", 4096, nullptr, 5, nullptr, 0);
+    xTaskCreatePinnedToCore(usbClientTask, "usb_client", 4096, nullptr, 5, nullptr, 0);
+  }
 
   if (USE_STA_WIFI) {
     WiFi.mode(WIFI_STA);
@@ -605,11 +633,12 @@ void setup() {
     }
     Serial.println();
     if (WiFi.status() == WL_CONNECTED) {
-      Serial.print("IP адрес ESP32: ");
+      Serial.print("IP адрес ESP32-S3 SuperMini: ");
       Serial.println(WiFi.localIP());
     }
   } else {
     WiFi.mode(WIFI_AP);
+    WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
     WiFi.softAP(AP_SSID, AP_PASS);
     Serial.printf("Точка доступа запущена: SSID=%s PASS=%s\n", AP_SSID, AP_PASS);
     Serial.print("IP адрес моста: ");
@@ -617,6 +646,7 @@ void setup() {
   }
 
   WiFi.setSleep(false);
+  WiFi.setTxPower(WIFI_POWER_17dBm);
   tcpServer.begin();
   tcpServer.setNoDelay(true);
   Serial.printf("TCP сервер KWP1281 слушает порт %u\n", TCP_PORT);
@@ -624,7 +654,11 @@ void setup() {
 
 void loop() {
   if (tcpServer.hasClient()) {
+#if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
+    WiFiClient newClient = tcpServer.accept();
+#else
     WiFiClient newClient = tcpServer.available();
+#endif
     if (newClient) {
       if (tcpClient && tcpClient.connected()) {
         tcpClient.stop();

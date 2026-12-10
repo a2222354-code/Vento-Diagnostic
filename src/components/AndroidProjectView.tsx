@@ -41,6 +41,7 @@ export const AndroidProjectView: React.FC = () => {
 
   const currentFile = ANDROID_PROJECT_FILES[selectedFileIdx] || ANDROID_PROJECT_FILES[0];
   const espFileIdx = ANDROID_PROJECT_FILES.findIndex((f) => f.filename === 'esp32_kkl_wifi_bridge.ino');
+  const espGuideIdx = ANDROID_PROJECT_FILES.findIndex((f) => f.filename === 'ESP32_S3_SUPERMINI_GUIDE.md');
   const espSchematicFile = ANDROID_PROJECT_FILES.find((f) => f.path === 'esp32/schematic.svg');
   const espSchematicDataUrl = espSchematicFile
     ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(espSchematicFile.content)}`
@@ -80,6 +81,13 @@ export const AndroidProjectView: React.FC = () => {
   const handleOpenEspInInspector = () => {
     if (espFileIdx >= 0) {
       setSelectedFileIdx(espFileIdx);
+      setActiveSubTab('code');
+    }
+  };
+
+  const handleOpenEspGuideInInspector = () => {
+    if (espGuideIdx >= 0) {
+      setSelectedFileIdx(espGuideIdx);
       setActiveSubTab('code');
     }
   };
@@ -284,7 +292,7 @@ git push -u origin main`;
             </div>
           </div>
 
-          {/* ESP32-S3 Wi-Fi Bridge Info Card */}
+          {/* ESP32-S3 SuperMini Wi-Fi Bridge Info Card */}
           <div className="bg-slate-900 border border-teal-800/70 rounded-xl p-4 space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-start gap-2.5">
@@ -293,21 +301,28 @@ git push -u origin main`;
                 </div>
                 <div>
                   <h4 className="text-sm font-bold text-slate-100">
-                    Беспроводной мост Wi-Fi на ESP32-S3 + USB KKL кабель
+                    Беспроводной мост Wi-Fi на ESP32-S3 SuperMini + USB KKL кабель
                   </h4>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Подключайте USB KKL кабель (FT232 / CH340 / CP2102) к порту USB-OTG платы ESP32-S3, а диагностику проводите со смартфона по Wi-Fi.
+                    Подключайте USB KKL кабель (FT232 / CH340 / CP2102) к порту USB-C платы ESP32-S3 SuperMini через OTG Y-кабель или DC-DC +5В, а диагностику ведите по Wi-Fi.
                   </p>
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   onClick={handleCopyEspFirmware}
                   className="px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-600 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
                 >
                   {copiedEsp ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                   <span>{copiedEsp ? 'Скетч скопирован!' : 'Копировать .ino'}</span>
+                </button>
+                <button
+                  onClick={handleOpenEspGuideInInspector}
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-teal-300 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                >
+                  <FileCode className="w-3.5 h-3.5" />
+                  <span>Инструкция SuperMini</span>
                 </button>
                 <button
                   onClick={handleOpenEspInInspector}
@@ -321,21 +336,21 @@ git push -u origin main`;
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
               <div className="bg-slate-950 p-2.5 rounded-lg border border-slate-800">
-                <strong className="text-teal-300 block mb-1">1. Схема подключения</strong>
+                <strong className="text-teal-300 block mb-1">1. Схема SuperMini</strong>
                 <span className="text-slate-400">
-                  Телефон (Wi-Fi) ⇄ ESP32-S3 (USB Host OTG + 5В) ⇄ USB KKL кабель ⇄ OBD-II авто.
+                  USB-C OTG Y-кабель (+5В от прикуривателя/DC-DC) → порт USB-C на ESP32-S3 SuperMini + KKL кабель.
                 </span>
               </div>
               <div className="bg-slate-950 p-2.5 rounded-lg border border-slate-800">
-                <strong className="text-teal-300 block mb-1">2. Прошивка Arduino IDE</strong>
+                <strong className="text-teal-300 block mb-1">2. Прошивка (BOOT + RST)</strong>
                 <span className="text-slate-400">
-                  Плата <code>ESP32S3 Dev Module</code>, USB Mode: <code>Hardware CDC and JTAG</code>. Залейте <code>esp32_kkl_wifi_bridge.ino</code>.
+                  <code>ESP32S3 Dev Module</code>, Flash <code>4MB</code>, PSRAM <code>Disabled</code>, USB Mode <code>Hardware CDC and JTAG</code>, CDC On Boot <code>Disabled</code>.
                 </span>
               </div>
               <div className="bg-slate-950 p-2.5 rounded-lg border border-slate-800">
-                <strong className="text-teal-300 block mb-1">3. Wi-Fi в телефоне</strong>
+                <strong className="text-teal-300 block mb-1">3. Wi-Fi в приложении</strong>
                 <span className="text-slate-400">
-                  Сеть <code>VENTO-KKL-WIFI</code> (пароль <code>ventokkl</code>), затем в приложении выберите <code>WI-FI (ESP32)</code> → <code>192.168.4.1:3333</code>.
+                  Сеть <code>VENTO-KKL-WIFI</code> (пароль <code>ventokkl</code>), затем шестерёнка вверху справа → <code>WI-FI (ESP32)</code> → <code>192.168.4.1:3333</code>.
                 </span>
               </div>
             </div>
@@ -393,7 +408,7 @@ git push -u origin main`;
         </div>
       )}
 
-      {/* VIEW 2: ESP32-S3 WI-FI SCHEMATIC & ASSEMBLY GUIDE */}
+      {/* VIEW 2: ESP32-S3 SUPERMINI WI-FI SCHEMATIC & ASSEMBLY GUIDE */}
       {activeSubTab === 'esp32' && (
         <div className="space-y-4">
           <div className="bg-slate-900 border border-teal-800/70 rounded-xl p-4 space-y-3">
@@ -401,13 +416,13 @@ git push -u origin main`;
               <div>
                 <h3 className="text-sm font-bold text-slate-100 flex items-center gap-2">
                   <Wifi className="w-4 h-4 text-teal-400" />
-                  <span>Папка esp32/: прошивка, схема и сборка Wi-Fi моста (ESP32-S3 + USB KKL)</span>
+                  <span>ESP32-S3 SuperMini: прошивка, схема и методика сборки (папка esp32/)</span>
                 </h3>
                 <p className="text-xs text-slate-400 mt-1">
-                  Все файлы лежат в папке <code>esp32/</code> проекта и внутри скачиваемого ZIP-архива.
+                  Полная инструкция сохранена в проекте в файле <code>esp32/ESP32_S3_SUPERMINI_GUIDE.md</code> и внутри скачиваемого ZIP-архива.
                 </p>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   onClick={handleCopyEspFirmware}
                   className="px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-600 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors"
@@ -416,11 +431,18 @@ git push -u origin main`;
                   <span>{copiedEsp ? 'Скетч скопирован!' : 'Копировать .ino'}</span>
                 </button>
                 <button
+                  onClick={handleOpenEspGuideInInspector}
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-teal-300 text-xs font-semibold flex items-center gap-1.5 transition-colors"
+                >
+                  <FileCode className="w-3.5 h-3.5" />
+                  <span>Открыть руководство (.md)</span>
+                </button>
+                <button
                   onClick={handleOpenEspInInspector}
                   className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-colors"
                 >
                   <FileCode className="w-3.5 h-3.5" />
-                  <span>Открыть код</span>
+                  <span>Открыть код (.ino)</span>
                 </button>
               </div>
             </div>
@@ -429,7 +451,7 @@ git push -u origin main`;
               <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 overflow-x-auto">
                 <img
                   src={espSchematicDataUrl}
-                  alt="Схема подключения ESP32-S3 к USB KKL и OBD-II VW Vento"
+                  alt="Схема подключения ESP32-S3 SuperMini к USB KKL и OBD-II VW Vento"
                   className="w-full max-w-4xl mx-auto h-auto rounded-lg"
                 />
               </div>
@@ -438,34 +460,34 @@ git push -u origin main`;
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2 text-xs">
-              <h4 className="text-sm font-bold text-slate-100">Распиновка USB Host на ESP32-S3</h4>
+              <h4 className="text-sm font-bold text-slate-100">Особенности подключения ESP32-S3 SuperMini</h4>
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-[11px]">
                   <thead>
                     <tr className="border-b border-slate-800 text-slate-400">
-                      <th className="py-1.5 pr-2">USB-A Female</th>
-                      <th className="py-1.5 pr-2">Пин ESP32-S3</th>
+                      <th className="py-1.5 pr-2">Линия USB-A (KKL)</th>
+                      <th className="py-1.5 pr-2">Куда на SuperMini</th>
                       <th className="py-1.5">Назначение</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/60 text-slate-200 font-mono">
                     <tr>
-                      <td className="py-1.5 pr-2 text-rose-400">Pin 1 (Красный)</td>
-                      <td className="py-1.5 pr-2">5V (VBUS)</td>
-                      <td className="py-1.5 font-sans text-slate-300">Питание FT232/CH340 (+5В обязательно!)</td>
+                      <td className="py-1.5 pr-2 text-rose-400">Pin 1 (+5V)</td>
+                      <td className="py-1.5 pr-2">+5В (Y-кабель / DC-DC)</td>
+                      <td className="py-1.5 font-sans text-slate-300">Питание FT232/CH340 и пина 5V платы</td>
                     </tr>
                     <tr>
-                      <td className="py-1.5 pr-2 text-slate-100">Pin 2 (Белый)</td>
-                      <td className="py-1.5 pr-2 text-blue-300">GPIO 19 (D-)</td>
-                      <td className="py-1.5 font-sans text-slate-300">USB Data Minus</td>
+                      <td className="py-1.5 pr-2 text-slate-100">Pin 2 (D-)</td>
+                      <td className="py-1.5 pr-2 text-blue-300">USB-C (GPIO19)</td>
+                      <td className="py-1.5 font-sans text-slate-300">Только через разъём USB-C OTG!</td>
                     </tr>
                     <tr>
-                      <td className="py-1.5 pr-2 text-emerald-400">Pin 3 (Зелёный)</td>
-                      <td className="py-1.5 pr-2 text-blue-300">GPIO 20 (D+)</td>
-                      <td className="py-1.5 font-sans text-slate-300">USB Data Plus</td>
+                      <td className="py-1.5 pr-2 text-emerald-400">Pin 3 (D+)</td>
+                      <td className="py-1.5 pr-2 text-blue-300">USB-C (GPIO20)</td>
+                      <td className="py-1.5 font-sans text-slate-300">Только через разъём USB-C OTG!</td>
                     </tr>
                     <tr>
-                      <td className="py-1.5 pr-2 text-slate-400">Pin 4 (Чёрный)</td>
+                      <td className="py-1.5 pr-2 text-slate-400">Pin 4 (GND)</td>
                       <td className="py-1.5 pr-2">GND</td>
                       <td className="py-1.5 font-sans text-slate-300">Общая земля с авто и DC-DC</td>
                     </tr>
@@ -473,18 +495,18 @@ git push -u origin main`;
                 </table>
               </div>
               <p className="text-[11px] text-amber-300 pt-1">
-                ⚠️ Важно: на платах DevKitC порт USB-OTG не подаёт 5В на выход без OTG Y-кабеля или подачи +5В на контакт VBUS!
+                ⚠️ На SuperMini пины GPIO19/20 не выведены на боковые гребёнки, а защитный диод блокирует 5В с пина 5V наружу. Используйте USB-C OTG Y-кабель с доп. питанием или инжектируйте +5В от DC-DC на VBUS!
               </p>
             </div>
 
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2 text-xs text-slate-300">
-              <h4 className="text-sm font-bold text-slate-100">Настройки Arduino IDE и подключение</h4>
+              <h4 className="text-sm font-bold text-slate-100">Методика прошивки SuperMini в Arduino IDE</h4>
               <ul className="list-disc list-inside space-y-1.5 leading-relaxed">
-                <li>Плата: <code>ESP32S3 Dev Module</code> (обычный ESP32-WROOM-32 не имеет USB Host).</li>
-                <li>USB Mode: <strong><code>Hardware CDC and JTAG</code></strong> (освобождает USB-OTG под Host).</li>
-                <li>USB CDC On Boot: <code>Disabled</code> (прошивка и лог через порт <code>UART/COM</code>).</li>
-                <li>Питание в авто: DC-DC <code>12В → 5.0В</code> с OBD-II (Pin 16/4) или OTG Y-кабель от прикуривателя.</li>
-                <li>Wi-Fi точка: <code>VENTO-KKL-WIFI</code>, пароль <code>ventokkl</code>, в приложении адрес <code>192.168.4.1:3333</code>.</li>
+                <li><strong>Вход в загрузчик:</strong> зажмите <code>BOOT</code>, нажмите <code>RST</code>, отпустите <code>BOOT</code> — появится COM-порт.</li>
+                <li>Плата: <code>ESP32S3 Dev Module</code> | Flash Size: <strong><code>4MB (32Mb)</code></strong> | PSRAM: <strong><code>Disabled</code></strong>.</li>
+                <li>USB Mode: <strong><code>Hardware CDC and JTAG</code></strong> | USB CDC On Boot: <strong><code>Disabled</code></strong>.</li>
+                <li>После прошивки нажмите <code>RST</code>; отладочный лог доступен на UART0 (<code>GPIO43 TX / 44 RX</code>).</li>
+                <li>Wi-Fi точка: <code>VENTO-KKL-WIFI</code>, пароль <code>ventokkl</code>, в приложении (⚙) адрес <code>192.168.4.1:3333</code>.</li>
               </ul>
             </div>
           </div>
