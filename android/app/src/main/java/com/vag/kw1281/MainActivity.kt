@@ -719,13 +719,13 @@ class MainActivity : AppCompatActivity() {
                 setResultText("Установка Wi-Fi соединения с ESP32 ($host:$port)...")
 
                 disconnectSession()
-                val wifiDriver = WifiEsp32Driver(host, port)
+                val wifiDriver = WifiEsp32Driver(host, port, applicationContext)
                 if (!wifiDriver.open()) {
                     tvStatus.text = "ESP32 недоступен по Wi-Fi"
                     setResultText("${wifiDriver.lastError ?: "Не удалось подключиться к ESP32"}\n\n" +
                             "• Убедитесь, что телефон подключён к Wi-Fi сети «VENTO-KKL-WIFI».\n" +
-                            "• Если используете домашний роутер, укажите IP-адрес ESP32 и порт 3333.\n" +
-                            "• Проверьте питание платы ESP32-S3.")
+                            "• Если Android спрашивает «Нет доступа к интернету» — нажмите «Использовать сеть».\n" +
+                            "• Проверьте питание платы ESP32-S3 и отключение 4G при сбоях маршрутизации.")
                     btnConnectEcu.isEnabled = true
                     updateConnectButtonState(connected = false)
                     return@launch
@@ -737,8 +737,8 @@ class MainActivity : AppCompatActivity() {
                     disconnectSession()
                     tvStatus.text = "ESP32: USB KKL не подключён"
                     setResultText("Wi-Fi связь с ESP32 установлена ($host:$port), но USB KKL кабель не обнаружен!\n\n" +
-                            "• Подключите KKL кабель (FTDI FT232 / CH340) в разъём USB-OTG платы ESP32-S3.\n" +
-                            "• Проверьте, подаётся ли питание 5В на шину USB Host (светодиод на KKL должен гореть).")
+                            "• Подключите KKL кабель (FTDI FT232 / CH340) в разъём USB-C OTG платы ESP32-S3.\n" +
+                            "• Проверьте питание +5В на Pin 1 (VBUS) разъёма KKL.")
                     btnConnectEcu.isEnabled = true
                     updateConnectButtonState(connected = false)
                     return@launch
@@ -751,9 +751,12 @@ class MainActivity : AppCompatActivity() {
                 tvStatus.text = "Инициализация $blockName по Wi-Fi..."
                 setResultText("ESP32 готов$adapterSuffix.\nУстановка связи с $blockName (5 бод -> 9600 бод)...")
 
+                val connectLogs = mutableListOf<String>()
                 val protocol = Kw1281Protocol(wifiDriver)
                 kwProtocol = protocol
-                val success = protocol.connect(selectedEcuAddress) { }
+                val success = protocol.connect(selectedEcuAddress) { msg ->
+                    synchronized(connectLogs) { connectLogs.add(msg) }
+                }
 
                 if (success) {
                     val pNum = if (protocol.ecuPartNumber.isNotEmpty()) protocol.ecuPartNumber else (if (selectedEcuAddress == 0x25) "1H0 953 257" else "3A0 907 311")
@@ -775,11 +778,12 @@ class MainActivity : AppCompatActivity() {
                     }
                 } else {
                     val errDetail = wifiDriver.lastError?.let { "\nДетали: $it" } ?: ""
+                    val traceText = if (connectLogs.isNotEmpty()) "\n\nЖурнал инициализации:\n• " + connectLogs.joinToString("\n• ") else ""
                     disconnectSession()
                     tvStatus.text = "Нет ответа от блока"
-                    setResultText("Блок $blockName не отвечает через ESP32.$errDetail\n\n" +
+                    setResultText("Блок $blockName не отвечает через ESP32$adapterSuffix.$errDetail$traceText\n\n" +
                             "• Проверьте, включено ли зажигание (приборная панель горит).\n" +
-                            "• Проверьте питание +12В на OBD2 разъёме KKL адаптера и контакт K-Line.")
+                            "• Проверьте +12В на Pin 16 OBD-II, массу (Pin 4/5) и контакт Pin 7 (K-Line).")
                     btnConnectEcu.isEnabled = true
                     updateConnectButtonState(connected = false)
                 }

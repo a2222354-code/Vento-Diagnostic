@@ -212,6 +212,10 @@ interface KLineTransport {
     description: 'TCP Wi-Fi драйвер связи с ESP32-S3 и подключённым USB KKL кабелем',
     content: `package com.vag.kw1281
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -246,7 +250,8 @@ import java.util.ArrayDeque
  */
 class WifiEsp32Driver(
     private val host: String,
-    private val port: Int = 3333
+    private val port: Int = 3333,
+    private val context: Context? = null
 ) : KLineTransport {
 
     data class Esp32UsbInfo(
@@ -288,29 +293,65 @@ class WifiEsp32Driver(
         private const val RSP_INFO = 0x84
     }
 
-    suspend fun open(): Boolean = withContext(Dispatchers.IO) {
-        try {
-            close()
-            lastError = null
-
-            val s = Socket()
-            s.tcpNoDelay = true
-            s.keepAlive = true
-            s.connect(InetSocketAddress(host, port), 3500)
-
-            socket = s
-            outputStream = s.getOutputStream()
-
-            val input = BufferedInputStream(s.getInputStream(), 2048)
-            readerJob = driverScope.launch {
-                readLoop(input)
+    @Suppress("DEPRECATION")
+    private fun findWifiNetwork(): Network? {
+        val ctx = context ?: return null
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
+        return try {
+            cm.allNetworks.firstOrNull { net ->
+                val caps = cm.getNetworkCapabilities(net)
+                caps != null &&
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
             }
-            true
-        } catch (t: Throwable) {
-            lastError = "Не удалось подключиться к ESP32 ($host:$port): \${t.message ?: t.javaClass.simpleName}"
-            close()
-            false
+        } catch (_: Throwable) {
+            null
         }
+    }
+
+    suspend fun open(): Boolean = withContext(Dispatchers.IO) {
+        close()
+        lastError = null
+
+        val wifiNetwork = findWifiNetwork()
+        var lastThrowable: Throwable? = null
+
+        for (attempt in 1..2) {
+            var s: Socket? = null
+            try {
+                s = Socket()
+                s.tcpNoDelay = true
+                s.keepAlive = true
+                wifiNetwork?.let { net ->
+                    try {
+                        net.bindSocket(s)
+                    } catch (_: Throwable) {}
+                }
+                s.connect(InetSocketAddress(host, port), 3500)
+
+                socket = s
+                outputStream = s.getOutputStream()
+
+                val input = BufferedInputStream(s.getInputStream(), 2048)
+                readerJob = driverScope.launch {
+                    readLoop(input)
+                }
+                return@withContext true
+            } catch (t: Throwable) {
+                lastThrowable = t
+                try { s?.close() } catch (_: Throwable) {}
+                if (attempt == 1) {
+                    delay(250)
+                }
+            }
+        }
+
+        val netHint = if (context != null && wifiNetwork == null) {
+            " (Android не направляет трафик в Wi-Fi — выберите «Использовать сеть без интернета» или отключите мобильные данные)"
+        } else ""
+        lastError = "Не удалось подключиться к ESP32 ($host:$port): \${lastThrowable?.message ?: lastThrowable?.javaClass?.simpleName ?: "нет ответа"}$netHint"
+        close()
+        false
     }
 
     private suspend fun readLoop(input: BufferedInputStream) {
@@ -524,7 +565,8 @@ class WifiEsp32Driver(
         if (!isOpen) return@withContext
         val frame = byteArrayOf(MAGIC.toByte(), CMD_TX_DATA.toByte(), 1, 0x03)
         if (sendFrame(frame)) {
-            val rx = readByte(45)
+            val echoWait = maxOf(timeoutMs, 180)
+            val rx = readByte(echoWait)
             if (rx >= 0 && rx != 0x03) {
                 unreadByte(rx)
             }
@@ -537,7 +579,8 @@ class WifiEsp32Driver(
         val sentVal = b.toInt() and 0xFF
         val frame = byteArrayOf(MAGIC.toByte(), CMD_TX_DATA.toByte(), 1, b)
         if (sendFrame(frame)) {
-            val rx = readByte(45)
+            val echoWait = maxOf(timeoutMs, 180)
+            val rx = readByte(echoWait)
             if (rx >= 0 && rx != sentVal) {
                 unreadByte(rx)
             }
@@ -1253,22 +1296,36 @@ class Kw1281Protocol(private val driver: KLineTransport) {
 
         val syncStart = System.currentTimeMillis()
         var syncFound = false
+        val unexpectedBytes = mutableListOf<String>()
 
         while (System.currentTimeMillis() - syncStart < 3500) {
             val b = driver.readByte(250)
             if (b == 0x55) {
                 syncFound = true
                 break
+            } else if (b >= 0 && unexpectedBytes.size < 8) {
+                unexpectedBytes.add("0x%02X".format(b))
             }
         }
 
-        if (!syncFound) return false
+        if (!syncFound) {
+            val rxInfo = if (unexpectedBytes.isEmpty()) "байтов не получено" else "приняты байты: \${unexpectedBytes.joinToString(" ")}"
+            onLog("Нет синхробайта 0x55 на $targetBaud бод ($rxInfo).")
+            return false
+        }
 
         val kb1 = driver.readByte(1000)
-        if (kb1 < 0) return false
+        if (kb1 < 0) {
+            onLog("Получен 0x55, но таймаут KB1.")
+            return false
+        }
         val kb2 = driver.readByte(1000)
-        if (kb2 < 0) return false
+        if (kb2 < 0) {
+            onLog("Получены 0x55, KB1=0x%02X, но таймаут KB2.".format(kb1))
+            return false
+        }
 
+        onLog("Ответ ЭБУ ($targetBaud бод): 0x55 KB1=0x%02X KB2=0x%02X".format(kb1, kb2))
         delay(35)
         val comp = ((kb2 xor 0xFF) and 0xFF).toByte()
         driver.writeRawByte(comp, 300)
@@ -5114,13 +5171,13 @@ class MainActivity : AppCompatActivity() {
                 setResultText("Установка Wi-Fi соединения с ESP32 ($host:$port)...")
 
                 disconnectSession()
-                val wifiDriver = WifiEsp32Driver(host, port)
+                val wifiDriver = WifiEsp32Driver(host, port, applicationContext)
                 if (!wifiDriver.open()) {
                     tvStatus.text = "ESP32 недоступен по Wi-Fi"
                     setResultText("\${wifiDriver.lastError ?: "Не удалось подключиться к ESP32"}\\n\\n" +
                             "• Убедитесь, что телефон подключён к Wi-Fi сети «VENTO-KKL-WIFI».\\n" +
-                            "• Если используете домашний роутер, укажите IP-адрес ESP32 и порт 3333.\\n" +
-                            "• Проверьте питание платы ESP32-S3.")
+                            "• Если Android спрашивает «Нет доступа к интернету» — нажмите «Использовать сеть».\\n" +
+                            "• Проверьте питание платы ESP32-S3 и отключение 4G при сбоях маршрутизации.")
                     btnConnectEcu.isEnabled = true
                     updateConnectButtonState(connected = false)
                     return@launch
@@ -5132,8 +5189,8 @@ class MainActivity : AppCompatActivity() {
                     disconnectSession()
                     tvStatus.text = "ESP32: USB KKL не подключён"
                     setResultText("Wi-Fi связь с ESP32 установлена ($host:$port), но USB KKL кабель не обнаружен!\\n\\n" +
-                            "• Подключите KKL кабель (FTDI FT232 / CH340) в разъём USB-OTG платы ESP32-S3.\\n" +
-                            "• Проверьте, подаётся ли питание 5В на шину USB Host (светодиод на KKL должен гореть).")
+                            "• Подключите KKL кабель (FTDI FT232 / CH340) в разъём USB-C OTG платы ESP32-S3.\\n" +
+                            "• Проверьте питание +5В на Pin 1 (VBUS) разъёма KKL.")
                     btnConnectEcu.isEnabled = true
                     updateConnectButtonState(connected = false)
                     return@launch
@@ -5146,9 +5203,12 @@ class MainActivity : AppCompatActivity() {
                 tvStatus.text = "Инициализация $blockName по Wi-Fi..."
                 setResultText("ESP32 готов$adapterSuffix.\\nУстановка связи с $blockName (5 бод -> 9600 бод)...")
 
+                val connectLogs = mutableListOf<String>()
                 val protocol = Kw1281Protocol(wifiDriver)
                 kwProtocol = protocol
-                val success = protocol.connect(selectedEcuAddress) { }
+                val success = protocol.connect(selectedEcuAddress) { msg ->
+                    synchronized(connectLogs) { connectLogs.add(msg) }
+                }
 
                 if (success) {
                     val pNum = if (protocol.ecuPartNumber.isNotEmpty()) protocol.ecuPartNumber else (if (selectedEcuAddress == 0x25) "1H0 953 257" else "3A0 907 311")
@@ -5170,11 +5230,12 @@ class MainActivity : AppCompatActivity() {
                     }
                 } else {
                     val errDetail = wifiDriver.lastError?.let { "\\nДетали: $it" } ?: ""
+                    val traceText = if (connectLogs.isNotEmpty()) "\\n\\nЖурнал инициализации:\\n• " + connectLogs.joinToString("\\n• ") else ""
                     disconnectSession()
                     tvStatus.text = "Нет ответа от блока"
-                    setResultText("Блок $blockName не отвечает через ESP32.$errDetail\\n\\n" +
+                    setResultText("Блок $blockName не отвечает через ESP32$adapterSuffix.$errDetail$traceText\\n\\n" +
                             "• Проверьте, включено ли зажигание (приборная панель горит).\\n" +
-                            "• Проверьте питание +12В на OBD2 разъёме KKL адаптера и контакт K-Line.")
+                            "• Проверьте +12В на Pin 16 OBD-II, массу (Pin 4/5) и контакт Pin 7 (K-Line).")
                     btnConnectEcu.isEnabled = true
                     updateConnectButtonState(connected = false)
                 }
@@ -6491,13 +6552,54 @@ static bool sendControlTransfer(
   return ctrlOk;
 }
 
+static bool recvControlTransfer(
+    uint8_t bmRequestType,
+    uint8_t bRequest,
+    uint16_t wValue,
+    uint16_t wIndex,
+    uint8_t* outData,
+    uint16_t wLength) {
+  if (!usbDevHandle || !ctrlTransfer || !ctrlSem || !outData || wLength == 0) return false;
+  if (sizeof(usb_setup_packet_t) + wLength > 64) return false;
+
+  xSemaphoreTake(ctrlSem, 0);
+
+  usb_setup_packet_t* setup = (usb_setup_packet_t*)ctrlTransfer->data_buffer;
+  setup->bmRequestType = bmRequestType;
+  setup->bRequest = bRequest;
+  setup->wValue = wValue;
+  setup->wIndex = wIndex;
+  setup->wLength = wLength;
+
+  ctrlTransfer->device_handle = usbDevHandle;
+  ctrlTransfer->bEndpointAddress = 0;
+  ctrlTransfer->num_bytes = sizeof(usb_setup_packet_t) + wLength;
+  ctrlTransfer->callback = onCtrlComplete;
+  ctrlTransfer->context = nullptr;
+  ctrlOk = false;
+
+  if (usb_host_transfer_submit_control(usbClientHandle, ctrlTransfer) != ESP_OK) {
+    return false;
+  }
+  if (xSemaphoreTake(ctrlSem, pdMS_TO_TICKS(300)) != pdTRUE) {
+    return false;
+  }
+  if (ctrlOk && ctrlTransfer->actual_num_bytes >= sizeof(usb_setup_packet_t) + wLength) {
+    memcpy(outData, ctrlTransfer->data_buffer + sizeof(usb_setup_packet_t), wLength);
+    return true;
+  }
+  return false;
+}
+
 static bool kklSetBaud(uint16_t baud) {
   if (chipType == CHIP_FTDI) {
     uint16_t wValue = (baud == 10400) ? 0x4120 : 0x4138;
     return sendControlTransfer(0x40, 0x03, wValue, 0x0000);
   } else if (chipType == CHIP_CH340) {
     uint16_t wIndex = (baud == 10400) ? 0xB802 : 0xB202;
-    return sendControlTransfer(0x40, 0x9A, 0x1312, wIndex);
+    bool ok1 = sendControlTransfer(0x40, 0x9A, 0x1312, wIndex);
+    bool ok2 = sendControlTransfer(0x40, 0x9A, 0x0F2C, 0x0008);
+    return ok1 && ok2;
   } else if (chipType == CHIP_CP210X) {
     uint32_t b = baud;
     return sendControlTransfer(0x41, 0x1E, 0x0000, 0x0000, (const uint8_t*)&b, 4);
@@ -6510,8 +6612,19 @@ static bool kklSetBreak(bool breakOn) {
     uint16_t wValue = breakOn ? 0x4008 : 0x0008;
     return sendControlTransfer(0x40, 0x04, wValue, 0x0001);
   } else if (chipType == CHIP_CH340) {
-    uint16_t wIndex = breakOn ? 0x0000 : 0x0101;
-    return sendControlTransfer(0x40, 0x9A, 0x0505, wIndex);
+    // По спецификации Linux ch341.c: старший байт 0x18 = LCR (bit 6 ENABLE_TX),
+    // младший байт 0x05 = BREAK (bit 0 = 1 норма, 0 = Break LOW)
+    uint8_t breakReg[2] = { 0x01, 0xC3 };
+    recvControlTransfer(0xC0, 0x95, 0x1805, 0x0000, breakReg, 2);
+    if (breakOn) {
+      breakReg[0] &= (uint8_t)~0x01;
+      breakReg[1] &= (uint8_t)~0x40;
+    } else {
+      breakReg[0] |= 0x01;
+      breakReg[1] |= 0x40;
+    }
+    uint16_t wIndex = ((uint16_t)breakReg[1] << 8) | breakReg[0];
+    return sendControlTransfer(0x40, 0x9A, 0x1805, wIndex);
   } else if (chipType == CHIP_CP210X) {
     return sendControlTransfer(0x41, 0x05, breakOn ? 1 : 0, 0x0000);
   }
@@ -6528,7 +6641,7 @@ static bool kklInitUart(uint16_t baud) {
     return true;
   } else if (chipType == CHIP_CH340) {
     sendControlTransfer(0x40, 0xA1, 0x0000, 0x0000);
-    sendControlTransfer(0x40, 0x9A, 0x2518, 0x00C3); // 8N1
+    sendControlTransfer(0x40, 0x9A, 0x2518, 0x00C3); // 8N1 RX+TX enabled
     kklSetBaud(baud);
     sendControlTransfer(0x40, 0xA4, (uint16_t)~((1 << 5) | (1 << 6)), 0x0000); // DTR+RTS active
     kklSetBreak(false);
@@ -6622,12 +6735,13 @@ static bool execute5BaudInit(uint8_t address, uint16_t targetBaud) {
   kklSetBreak(false);
   if (!waitDeadline(10)) return false;
 
-  // 11. Пауза 25 мс и переключение в штатный режим 8N1
-  delay(25);
+  // 11. Сразу после окончания стоп-бита сбрасываем эхо/мусор от Break ДО ответа 0x55 от ЭБУ!
+  // НЕ вызываем полный SIO_RESET/0xA1 здесь, чтобы не потерять синхробайт 0x55 на W1 (~25-60 мс).
   if (!usbDeviceReady) return false;
-  kklInitUart(targetBaud);
+  kklSetBreak(false);
   kklPurgeBuffers();
-  return true;
+  delay(5);
+  return usbDeviceReady;
 }
 
 // ================= ОТКРЫТИЕ / ЗАКРЫТИЕ USB УСТРОЙСТВА =================
@@ -6911,6 +7025,10 @@ void setup() {
     xTaskCreatePinnedToCore(usbClientTask, "usb_client", 4096, nullptr, 5, nullptr, 0);
   }
 
+  WiFi.persistent(false);
+  WiFi.disconnect(true, true);
+  delay(100);
+
   if (USE_STA_WIFI) {
     WiFi.mode(WIFI_STA);
     WiFi.begin(STA_SSID, STA_PASS);
@@ -6927,15 +7045,23 @@ void setup() {
     }
   } else {
     WiFi.mode(WIFI_AP);
+    delay(100);
     WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0));
-    WiFi.softAP(AP_SSID, AP_PASS);
-    Serial.printf("Точка доступа запущена: SSID=%s PASS=%s\\n", AP_SSID, AP_PASS);
+    WiFi.softAP(AP_SSID, AP_PASS, 6, 0, 4);
+    WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
+      if (event == ARDUINO_EVENT_WIFI_AP_STACONNECTED) {
+        Serial.println("Wi-Fi клиент подключился к точке доступа.");
+      } else if (event == ARDUINO_EVENT_WIFI_AP_STADISCONNECTED) {
+        Serial.println("Wi-Fi клиент отключился от точки доступа.");
+      }
+    });
+    Serial.printf("Точка доступа запущена (канал 6): SSID=%s PASS=%s\\n", AP_SSID, AP_PASS);
     Serial.print("IP адрес моста: ");
     Serial.println(WiFi.softAPIP());
   }
 
   WiFi.setSleep(false);
-  WiFi.setTxPower(WIFI_POWER_17dBm);
+  WiFi.setTxPower(WIFI_POWER_15dBm);
   tcpServer.begin();
   tcpServer.setNoDelay(true);
   Serial.printf("TCP сервер KWP1281 слушает порт %u\\n", TCP_PORT);

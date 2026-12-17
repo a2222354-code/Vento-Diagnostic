@@ -310,22 +310,36 @@ class Kw1281Protocol(private val driver: KLineTransport) {
 
         val syncStart = System.currentTimeMillis()
         var syncFound = false
+        val unexpectedBytes = mutableListOf<String>()
 
         while (System.currentTimeMillis() - syncStart < 3500) {
             val b = driver.readByte(250)
             if (b == 0x55) {
                 syncFound = true
                 break
+            } else if (b >= 0 && unexpectedBytes.size < 8) {
+                unexpectedBytes.add("0x%02X".format(b))
             }
         }
 
-        if (!syncFound) return false
+        if (!syncFound) {
+            val rxInfo = if (unexpectedBytes.isEmpty()) "байтов не получено" else "приняты байты: ${unexpectedBytes.joinToString(" ")}"
+            onLog("Нет синхробайта 0x55 на $targetBaud бод ($rxInfo).")
+            return false
+        }
 
         val kb1 = driver.readByte(1000)
-        if (kb1 < 0) return false
+        if (kb1 < 0) {
+            onLog("Получен 0x55, но таймаут KB1.")
+            return false
+        }
         val kb2 = driver.readByte(1000)
-        if (kb2 < 0) return false
+        if (kb2 < 0) {
+            onLog("Получены 0x55, KB1=0x%02X, но таймаут KB2.".format(kb1))
+            return false
+        }
 
+        onLog("Ответ ЭБУ ($targetBaud бод): 0x55 KB1=0x%02X KB2=0x%02X".format(kb1, kb2))
         delay(35)
         val comp = ((kb2 xor 0xFF) and 0xFF).toByte()
         driver.writeRawByte(comp, 300)

@@ -1,5 +1,9 @@
 package com.vag.kw1281
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,7 +38,8 @@ import java.util.ArrayDeque
  */
 class WifiEsp32Driver(
     private val host: String,
-    private val port: Int = 3333
+    private val port: Int = 3333,
+    private val context: Context? = null
 ) : KLineTransport {
 
     data class Esp32UsbInfo(
@@ -76,29 +81,65 @@ class WifiEsp32Driver(
         private const val RSP_INFO = 0x84
     }
 
-    suspend fun open(): Boolean = withContext(Dispatchers.IO) {
-        try {
-            close()
-            lastError = null
-
-            val s = Socket()
-            s.tcpNoDelay = true
-            s.keepAlive = true
-            s.connect(InetSocketAddress(host, port), 3500)
-
-            socket = s
-            outputStream = s.getOutputStream()
-
-            val input = BufferedInputStream(s.getInputStream(), 2048)
-            readerJob = driverScope.launch {
-                readLoop(input)
+    @Suppress("DEPRECATION")
+    private fun findWifiNetwork(): Network? {
+        val ctx = context ?: return null
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
+        return try {
+            cm.allNetworks.firstOrNull { net ->
+                val caps = cm.getNetworkCapabilities(net)
+                caps != null &&
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
             }
-            true
-        } catch (t: Throwable) {
-            lastError = "Не удалось подключиться к ESP32 ($host:$port): ${t.message ?: t.javaClass.simpleName}"
-            close()
-            false
+        } catch (_: Throwable) {
+            null
         }
+    }
+
+    suspend fun open(): Boolean = withContext(Dispatchers.IO) {
+        close()
+        lastError = null
+
+        val wifiNetwork = findWifiNetwork()
+        var lastThrowable: Throwable? = null
+
+        for (attempt in 1..2) {
+            var s: Socket? = null
+            try {
+                s = Socket()
+                s.tcpNoDelay = true
+                s.keepAlive = true
+                wifiNetwork?.let { net ->
+                    try {
+                        net.bindSocket(s)
+                    } catch (_: Throwable) {}
+                }
+                s.connect(InetSocketAddress(host, port), 3500)
+
+                socket = s
+                outputStream = s.getOutputStream()
+
+                val input = BufferedInputStream(s.getInputStream(), 2048)
+                readerJob = driverScope.launch {
+                    readLoop(input)
+                }
+                return@withContext true
+            } catch (t: Throwable) {
+                lastThrowable = t
+                try { s?.close() } catch (_: Throwable) {}
+                if (attempt == 1) {
+                    delay(250)
+                }
+            }
+        }
+
+        val netHint = if (context != null && wifiNetwork == null) {
+            " (Android не направляет трафик в Wi-Fi — выберите «Использовать сеть без интернета» или отключите мобильные данные)"
+        } else ""
+        lastError = "Не удалось подключиться к ESP32 ($host:$port): ${lastThrowable?.message ?: lastThrowable?.javaClass?.simpleName ?: "нет ответа"}$netHint"
+        close()
+        false
     }
 
     private suspend fun readLoop(input: BufferedInputStream) {
@@ -312,7 +353,8 @@ class WifiEsp32Driver(
         if (!isOpen) return@withContext
         val frame = byteArrayOf(MAGIC.toByte(), CMD_TX_DATA.toByte(), 1, 0x03)
         if (sendFrame(frame)) {
-            val rx = readByte(45)
+            val echoWait = maxOf(timeoutMs, 180)
+            val rx = readByte(echoWait)
             if (rx >= 0 && rx != 0x03) {
                 unreadByte(rx)
             }
@@ -325,7 +367,8 @@ class WifiEsp32Driver(
         val sentVal = b.toInt() and 0xFF
         val frame = byteArrayOf(MAGIC.toByte(), CMD_TX_DATA.toByte(), 1, b)
         if (sendFrame(frame)) {
-            val rx = readByte(45)
+            val echoWait = maxOf(timeoutMs, 180)
+            val rx = readByte(echoWait)
             if (rx >= 0 && rx != sentVal) {
                 unreadByte(rx)
             }
