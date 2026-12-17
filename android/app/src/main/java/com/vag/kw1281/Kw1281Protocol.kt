@@ -41,6 +41,7 @@ class Kw1281Protocol(private val driver: KLineTransport) {
     private var keepAliveJob: Job? = null
     private var consecutiveKeepAliveErrors = 0
     private var preferredGroupReadCmd: Int? = null
+    private var sessionLogger: ((String) -> Unit)? = null
 
     data class KwBlock(
         val length: Int,
@@ -280,6 +281,7 @@ class Kw1281Protocol(private val driver: KLineTransport) {
                 ecuComponent = ""
                 ecuExtra = ""
                 activeAddress = targetAddr
+                sessionLogger = onLog
 
                 val blockName = if (targetAddr == 0x25) "Иммобилайзер (0x25)" else "ЭБУ Двигателя (0x01)"
                 onLog("Подключение: $blockName...")
@@ -305,6 +307,12 @@ class Kw1281Protocol(private val driver: KLineTransport) {
     }
 
     private suspend fun tryConnectSpeed(targetAddr: Int, targetBaud: Int, onLog: (String) -> Unit): Boolean {
+        val fastInit = driver.connect5BaudWithHandshake(targetAddr, targetBaud, onLog)
+        if (fastInit != null) {
+            if (!fastInit.success) return false
+            return readIdentificationBlocks(onLog)
+        }
+
         val sent = driver.send5BaudInitAddress(targetAddr, targetBaud, onLog)
         if (!sent) return false
 
@@ -378,6 +386,13 @@ class Kw1281Protocol(private val driver: KLineTransport) {
 
     private suspend fun sendBlockInternal(title: Int, payload: ByteArray = ByteArray(0)): Boolean {
         blockCounter = (blockCounter + 1) and 0xFF
+        val fastResult = driver.sendKwpBlockFast(blockCounter, title, payload) { msg ->
+            sessionLogger?.invoke(msg)
+        }
+        if (fastResult != null) {
+            return fastResult
+        }
+
         val length = 3 + payload.size
         val packet = ArrayList<Byte>(length + 1)
         packet.add(length.toByte())
@@ -399,6 +414,21 @@ class Kw1281Protocol(private val driver: KLineTransport) {
     }
 
     private suspend fun receiveBlockInternal(timeoutMs: Int = 1500): KwBlock? {
+        val fastRes = driver.receiveKwpBlockFast(timeoutMs) { msg ->
+            sessionLogger?.invoke(msg)
+        }
+        when (fastRes.outcome) {
+            KwpFastBlockOutcome.OK -> {
+                val rb = fastRes.block ?: return null
+                blockCounter = rb.counter
+                return KwBlock(rb.len, rb.counter, rb.title, rb.data)
+            }
+            KwpFastBlockOutcome.FAILED -> return null
+            KwpFastBlockOutcome.NOT_SUPPORTED -> {
+                // Продолжаем побайтовый обмен (USB OTG)
+            }
+        }
+
         val len = driver.readByte(timeoutMs)
         if (len < 3 || len > 32) return null
         sendByteAck(len)

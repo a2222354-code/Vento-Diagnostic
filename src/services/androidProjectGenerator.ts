@@ -172,6 +172,31 @@ jobs:
     description: 'Единый интерфейс транспорта K-Line (USB OTG и Wi-Fi ESP32)',
     content: `package com.vag.kw1281
 
+data class KwpHandshakeResult(
+    val success: Boolean,
+    val kb1: Int = -1,
+    val kb2: Int = -1,
+    val txEchoOk: Boolean = true
+)
+
+data class KwpRawBlock(
+    val len: Int,
+    val counter: Int,
+    val title: Int,
+    val data: ByteArray
+)
+
+enum class KwpFastBlockOutcome {
+    NOT_SUPPORTED,
+    OK,
+    FAILED
+}
+
+data class KwpFastBlockResult(
+    val outcome: KwpFastBlockOutcome,
+    val block: KwpRawBlock? = null
+)
+
 /**
  * Общий транспортный интерфейс шины K-Line для протокола KWP1281.
  * Позволяет работать как напрямую через USB-OTG (FTDI/CH340),
@@ -186,6 +211,24 @@ interface KLineTransport {
         targetBaud: Int = 9600,
         onLog: (String) -> Unit
     ): Boolean
+
+    suspend fun connect5BaudWithHandshake(
+        address: Int = 0x01,
+        targetBaud: Int = 9600,
+        onLog: (String) -> Unit
+    ): KwpHandshakeResult? = null
+
+    suspend fun receiveKwpBlockFast(
+        timeoutMs: Int,
+        onLog: (String) -> Unit = {}
+    ): KwpFastBlockResult = KwpFastBlockResult(KwpFastBlockOutcome.NOT_SUPPORTED)
+
+    suspend fun sendKwpBlockFast(
+        counter: Int,
+        title: Int,
+        payload: ByteArray,
+        onLog: (String) -> Unit = {}
+    ): Boolean? = null
 
     suspend fun readByte(timeoutMs: Int): Int
 
@@ -275,6 +318,28 @@ class WifiEsp32Driver(
     @Volatile
     private var pendingInfoResult: CompletableDeferred<Esp32UsbInfo>? = null
 
+    private data class EspConnectRsp(
+        val ok: Boolean,
+        val codeOrEcho: Int,
+        val kb1: Int,
+        val kb2: Int,
+        val extra: ByteArray
+    )
+
+    private data class EspBlockRsp(
+        val status: Int,
+        val payload: ByteArray
+    )
+
+    @Volatile
+    private var pendingKwpConnectResult: CompletableDeferred<EspConnectRsp>? = null
+
+    @Volatile
+    private var pendingKwpBlockResult: CompletableDeferred<EspBlockRsp>? = null
+
+    @Volatile
+    private var pendingKwpSendResult: CompletableDeferred<Pair<Boolean, Int>>? = null
+
     override var lastError: String? = null
         private set
 
@@ -287,10 +352,16 @@ class WifiEsp32Driver(
         private const val CMD_TX_DATA = 0x02
         private const val CMD_CLEAR_BUF = 0x03
         private const val CMD_PING_INFO = 0x04
+        private const val CMD_KWP_CONNECT = 0x05
+        private const val CMD_KWP_RECV_BLOCK = 0x06
+        private const val CMD_KWP_SEND_BLOCK = 0x07
 
         private const val RSP_5BAUD_DONE = 0x81
         private const val RSP_RX_DATA = 0x82
         private const val RSP_INFO = 0x84
+        private const val RSP_KWP_CONNECT = 0x85
+        private const val RSP_KWP_BLOCK = 0x86
+        private const val RSP_KWP_SEND_DONE = 0x87
     }
 
     @Suppress("DEPRECATION")
@@ -401,6 +472,43 @@ class WifiEsp32Driver(
                         val pid = ((ph and 0xFF) shl 8) or (pl and 0xFF)
                         pendingInfoResult?.complete(Esp32UsbInfo(ready == 1, vid, pid))
                     }
+                    RSP_KWP_CONNECT -> {
+                        val status = input.read()
+                        val codeOrEcho = input.read()
+                        val kb1 = input.read()
+                        val kb2 = input.read()
+                        val extraLen = input.read()
+                        if (status < 0 || codeOrEcho < 0 || kb1 < 0 || kb2 < 0 || extraLen < 0) break
+                        val extra = ByteArray(extraLen)
+                        var offset = 0
+                        while (offset < extraLen) {
+                            val r = input.read(extra, offset, extraLen - offset)
+                            if (r < 0) return
+                            offset += r
+                        }
+                        pendingKwpConnectResult?.complete(
+                            EspConnectRsp(status == 1, codeOrEcho, kb1 and 0xFF, kb2 and 0xFF, extra)
+                        )
+                    }
+                    RSP_KWP_BLOCK -> {
+                        val status = input.read()
+                        val pLen = input.read()
+                        if (status < 0 || pLen < 0) break
+                        val payload = ByteArray(pLen)
+                        var offset = 0
+                        while (offset < pLen) {
+                            val r = input.read(payload, offset, pLen - offset)
+                            if (r < 0) return
+                            offset += r
+                        }
+                        pendingKwpBlockResult?.complete(EspBlockRsp(status, payload))
+                    }
+                    RSP_KWP_SEND_DONE -> {
+                        val status = input.read()
+                        val errInfo = input.read()
+                        if (status < 0 || errInfo < 0) break
+                        pendingKwpSendResult?.complete((status == 1) to errInfo)
+                    }
                 }
             }
         } catch (t: Throwable) {
@@ -408,6 +516,9 @@ class WifiEsp32Driver(
         } finally {
             pending5BaudResult?.complete(false to 0xFE)
             pendingInfoResult?.cancel()
+            pendingKwpConnectResult?.cancel()
+            pendingKwpBlockResult?.cancel()
+            pendingKwpSendResult?.cancel()
             rxSignal.trySend(Unit)
         }
     }
@@ -482,6 +593,167 @@ class WifiEsp32Driver(
                 2 -> "Неподдерживаемый USB-UART адаптер в ESP32"
                 else -> "Ошибка 5-бодовой посылки на ESP32 (код \${res.second})"
             }
+            return@withContext false
+        }
+        true
+    }
+
+    override suspend fun connect5BaudWithHandshake(
+        address: Int,
+        targetBaud: Int,
+        onLog: (String) -> Unit
+    ): KwpHandshakeResult? = withContext(Dispatchers.IO) {
+        if (!isOpen) {
+            lastError = "Wi-Fi соединение с ESP32 закрыто"
+            return@withContext KwpHandshakeResult(false)
+        }
+
+        synchronized(rxQueue) {
+            rxQueue.clear()
+        }
+
+        onLog("Wi-Fi ESP32: 5-бод + аппаратное рукопожатие W4 (0x%02X -> %d бод)...".format(address, targetBaud))
+        val deferred = CompletableDeferred<EspConnectRsp>()
+        pendingKwpConnectResult = deferred
+
+        val frame = byteArrayOf(
+            MAGIC.toByte(),
+            CMD_KWP_CONNECT.toByte(),
+            (address and 0xFF).toByte(),
+            ((targetBaud shr 8) and 0xFF).toByte(),
+            (targetBaud and 0xFF).toByte()
+        )
+        if (!sendFrame(frame)) {
+            pendingKwpConnectResult = null
+            return@withContext KwpHandshakeResult(false)
+        }
+
+        val res = withTimeoutOrNull(8500L) { deferred.await() }
+        pendingKwpConnectResult = null
+
+        if (res == null) {
+            lastError = "Таймаут аппаратного подключения на ESP32"
+            onLog("Таймаут ожидания ответа от ESP32 при 5-бодовой инициализации.")
+            return@withContext KwpHandshakeResult(false)
+        }
+
+        if (!res.ok) {
+            when (res.codeOrEcho) {
+                1 -> {
+                    lastError = "USB KKL кабель не подключён к USB-OTG платы ESP32"
+                    onLog("USB KKL кабель не обнаружен на ESP32.")
+                }
+                2 -> {
+                    lastError = "Сбой 5-бодовой посылки на ESP32"
+                    onLog("Сбой формирования 5-бодовой посылки на ESP32.")
+                }
+                3 -> {
+                    val rxInfo = if (res.extra.isEmpty()) {
+                        "байтов не получено"
+                    } else {
+                        "приняты байты: " + res.extra.joinToString(" ") { "0x%02X".format(it.toInt() and 0xFF) }
+                    }
+                    onLog("Нет синхробайта 0x55 на $targetBaud бод ($rxInfo).")
+                }
+                4 -> onLog("Получен 0x55 на $targetBaud бод, но таймаут KB1.")
+                5 -> onLog("Получены 0x55 и KB1=0x%02X на $targetBaud бод, но таймаут KB2.".format(res.kb1))
+                else -> onLog("Ошибка инициализации на ESP32 (код \${res.codeOrEcho}).")
+            }
+            return@withContext KwpHandshakeResult(false)
+        }
+
+        val echoOk = res.codeOrEcho == 1
+        val echoTag = if (echoOk) "TX-эхо ~KB2 OK" else "нет TX-эхо ~KB2!"
+        onLog("Ответ ЭБУ ($targetBaud бод): 0x55 KB1=0x%02X KB2=0x%02X (W4=30мс, $echoTag)".format(res.kb1, res.kb2))
+        KwpHandshakeResult(success = true, kb1 = res.kb1, kb2 = res.kb2, txEchoOk = echoOk)
+    }
+
+    override suspend fun receiveKwpBlockFast(
+        timeoutMs: Int,
+        onLog: (String) -> Unit
+    ): KwpFastBlockResult = withContext(Dispatchers.IO) {
+        if (!isOpen) return@withContext KwpFastBlockResult(KwpFastBlockOutcome.FAILED)
+
+        val deferred = CompletableDeferred<EspBlockRsp>()
+        pendingKwpBlockResult = deferred
+        val tClamped = timeoutMs.coerceIn(100, 10000)
+        val frame = byteArrayOf(
+            MAGIC.toByte(),
+            CMD_KWP_RECV_BLOCK.toByte(),
+            ((tClamped shr 8) and 0xFF).toByte(),
+            (tClamped and 0xFF).toByte()
+        )
+        if (!sendFrame(frame)) {
+            pendingKwpBlockResult = null
+            return@withContext KwpFastBlockResult(KwpFastBlockOutcome.FAILED)
+        }
+
+        val res = withTimeoutOrNull((tClamped + 1500).toLong()) { deferred.await() }
+        pendingKwpBlockResult = null
+
+        if (res == null) {
+            onLog("Таймаут TCP при чтении блока с ESP32.")
+            return@withContext KwpFastBlockResult(KwpFastBlockOutcome.FAILED)
+        }
+
+        when (res.status) {
+            1 -> {
+                if (res.payload.size < 3) return@withContext KwpFastBlockResult(KwpFastBlockOutcome.FAILED)
+                val len = res.payload[0].toInt() and 0xFF
+                val counter = res.payload[1].toInt() and 0xFF
+                val title = res.payload[2].toInt() and 0xFF
+                val data = if (res.payload.size > 3) res.payload.copyOfRange(3, res.payload.size) else ByteArray(0)
+                KwpFastBlockResult(KwpFastBlockOutcome.OK, KwpRawBlock(len, counter, title, data))
+            }
+            2 -> {
+                onLog("ЭБУ не начал передачу блока (таймаут ожидания).")
+                KwpFastBlockResult(KwpFastBlockOutcome.FAILED)
+            }
+            3 -> {
+                val hex = res.payload.joinToString(" ") { "0x%02X".format(it.toInt() and 0xFF) }
+                onLog("Некорректный старт блока от ЭБУ: $hex")
+                KwpFastBlockResult(KwpFastBlockOutcome.FAILED)
+            }
+            4 -> {
+                onLog("Обрыв приёма блока в середине (таймаут байта).")
+                KwpFastBlockResult(KwpFastBlockOutcome.FAILED)
+            }
+            else -> KwpFastBlockResult(KwpFastBlockOutcome.FAILED)
+        }
+    }
+
+    override suspend fun sendKwpBlockFast(
+        counter: Int,
+        title: Int,
+        payload: ByteArray,
+        onLog: (String) -> Unit
+    ): Boolean? = withContext(Dispatchers.IO) {
+        if (!isOpen) return@withContext false
+        val totalLen = (3 + payload.size).coerceAtMost(64)
+        val deferred = CompletableDeferred<Pair<Boolean, Int>>()
+        pendingKwpSendResult = deferred
+
+        val frame = ByteArray(3 + totalLen)
+        frame[0] = MAGIC.toByte()
+        frame[1] = CMD_KWP_SEND_BLOCK.toByte()
+        frame[2] = totalLen.toByte()
+        frame[3] = totalLen.toByte()
+        frame[4] = (counter and 0xFF).toByte()
+        frame[5] = (title and 0xFF).toByte()
+        if (payload.isNotEmpty()) {
+            System.arraycopy(payload, 0, frame, 6, totalLen - 3)
+        }
+
+        if (!sendFrame(frame)) {
+            pendingKwpSendResult = null
+            return@withContext false
+        }
+
+        val res = withTimeoutOrNull(3500L) { deferred.await() }
+        pendingKwpSendResult = null
+
+        if (res == null || !res.first) {
+            onLog("Сбой передачи блока на ESP32 (код \${res?.second ?: -1}).")
             return@withContext false
         }
         true
@@ -606,6 +878,12 @@ class WifiEsp32Driver(
         pending5BaudResult = null
         pendingInfoResult?.cancel()
         pendingInfoResult = null
+        pendingKwpConnectResult?.cancel()
+        pendingKwpConnectResult = null
+        pendingKwpBlockResult?.cancel()
+        pendingKwpBlockResult = null
+        pendingKwpSendResult?.cancel()
+        pendingKwpSendResult = null
         try {
             readerJob?.cancel()
         } catch (_: Throwable) {}
@@ -1027,6 +1305,7 @@ class Kw1281Protocol(private val driver: KLineTransport) {
     private var keepAliveJob: Job? = null
     private var consecutiveKeepAliveErrors = 0
     private var preferredGroupReadCmd: Int? = null
+    private var sessionLogger: ((String) -> Unit)? = null
 
     data class KwBlock(
         val length: Int,
@@ -1266,6 +1545,7 @@ class Kw1281Protocol(private val driver: KLineTransport) {
                 ecuComponent = ""
                 ecuExtra = ""
                 activeAddress = targetAddr
+                sessionLogger = onLog
 
                 val blockName = if (targetAddr == 0x25) "Иммобилайзер (0x25)" else "ЭБУ Двигателя (0x01)"
                 onLog("Подключение: $blockName...")
@@ -1291,6 +1571,12 @@ class Kw1281Protocol(private val driver: KLineTransport) {
     }
 
     private suspend fun tryConnectSpeed(targetAddr: Int, targetBaud: Int, onLog: (String) -> Unit): Boolean {
+        val fastInit = driver.connect5BaudWithHandshake(targetAddr, targetBaud, onLog)
+        if (fastInit != null) {
+            if (!fastInit.success) return false
+            return readIdentificationBlocks(onLog)
+        }
+
         val sent = driver.send5BaudInitAddress(targetAddr, targetBaud, onLog)
         if (!sent) return false
 
@@ -1364,6 +1650,13 @@ class Kw1281Protocol(private val driver: KLineTransport) {
 
     private suspend fun sendBlockInternal(title: Int, payload: ByteArray = ByteArray(0)): Boolean {
         blockCounter = (blockCounter + 1) and 0xFF
+        val fastResult = driver.sendKwpBlockFast(blockCounter, title, payload) { msg ->
+            sessionLogger?.invoke(msg)
+        }
+        if (fastResult != null) {
+            return fastResult
+        }
+
         val length = 3 + payload.size
         val packet = ArrayList<Byte>(length + 1)
         packet.add(length.toByte())
@@ -1385,6 +1678,21 @@ class Kw1281Protocol(private val driver: KLineTransport) {
     }
 
     private suspend fun receiveBlockInternal(timeoutMs: Int = 1500): KwBlock? {
+        val fastRes = driver.receiveKwpBlockFast(timeoutMs) { msg ->
+            sessionLogger?.invoke(msg)
+        }
+        when (fastRes.outcome) {
+            KwpFastBlockOutcome.OK -> {
+                val rb = fastRes.block ?: return null
+                blockCounter = rb.counter
+                return KwBlock(rb.len, rb.counter, rb.title, rb.data)
+            }
+            KwpFastBlockOutcome.FAILED -> return null
+            KwpFastBlockOutcome.NOT_SUPPORTED -> {
+                // Продолжаем побайтовый обмен (USB OTG)
+            }
+        }
+
         val len = driver.readByte(timeoutMs)
         if (len < 3 || len > 32) return null
         sendByteAck(len)
@@ -6392,15 +6700,21 @@ static const char* STA_SSID = "YOUR_ROUTER_SSID";
 static const char* STA_PASS = "YOUR_ROUTER_PASS";
 
 // ================= БИНАРНЫЙ ПРОТОКОЛ =================
-#define PROTO_MAGIC     0xAA
-#define CMD_5BAUD_INIT  0x01
-#define CMD_TX_DATA     0x02
-#define CMD_CLEAR_BUF   0x03
-#define CMD_PING_INFO   0x04
+#define PROTO_MAGIC        0xAA
+#define CMD_5BAUD_INIT     0x01
+#define CMD_TX_DATA        0x02
+#define CMD_CLEAR_BUF      0x03
+#define CMD_PING_INFO      0x04
+#define CMD_KWP_CONNECT    0x05
+#define CMD_KWP_RECV_BLOCK 0x06
+#define CMD_KWP_SEND_BLOCK 0x07
 
-#define RSP_5BAUD_DONE  0x81
-#define RSP_RX_DATA     0x82
-#define RSP_INFO        0x84
+#define RSP_5BAUD_DONE     0x81
+#define RSP_RX_DATA        0x82
+#define RSP_INFO           0x84
+#define RSP_KWP_CONNECT    0x85
+#define RSP_KWP_BLOCK      0x86
+#define RSP_KWP_SEND_DONE  0x87
 
 enum KklChipType {
   CHIP_NONE = 0,
@@ -6441,6 +6755,8 @@ static uint8_t rxRing[RX_RING_SIZE];
 static volatile uint16_t rxHead = 0;
 static volatile uint16_t rxTail = 0;
 static portMUX_TYPE rxMux = portMUX_INITIALIZER_UNLOCKED;
+static int pushedBackByte = -1;
+static volatile bool kwpBlockSessionActive = false;
 
 static void pushRxBytes(const uint8_t* data, size_t len) {
   if (len == 0) return;
@@ -6457,6 +6773,10 @@ static void pushRxBytes(const uint8_t* data, size_t len) {
 
 static size_t popRxBytes(uint8_t* out, size_t maxLen) {
   size_t count = 0;
+  if (pushedBackByte >= 0 && count < maxLen) {
+    out[count++] = (uint8_t)pushedBackByte;
+    pushedBackByte = -1;
+  }
   portENTER_CRITICAL(&rxMux);
   while (rxTail != rxHead && count < maxLen) {
     out[count++] = rxRing[rxTail];
@@ -6467,6 +6787,7 @@ static size_t popRxBytes(uint8_t* out, size_t maxLen) {
 }
 
 static void clearRxRing() {
+  pushedBackByte = -1;
   portENTER_CRITICAL(&rxMux);
   rxHead = 0;
   rxTail = 0;
@@ -6923,6 +7244,280 @@ static void sendTcp5BaudResponse(bool ok, uint8_t errCode) {
   tcpClient.flush();
 }
 
+static int nextRxByteBlocking(uint32_t timeoutMs) {
+  if (pushedBackByte >= 0) {
+    int b = pushedBackByte;
+    pushedBackByte = -1;
+    return b;
+  }
+  uint32_t start = millis();
+  while (true) {
+    uint8_t b = 0;
+    if (popRxBytes(&b, 1) == 1) {
+      return (int)b;
+    }
+    if (!usbDeviceReady || !tcpClient || !tcpClient.connected()) {
+      return -1;
+    }
+    if (millis() - start >= timeoutMs) {
+      return -1;
+    }
+    delay(1);
+  }
+}
+
+static bool eatTxEcho(uint8_t sentByte, uint32_t timeoutMs) {
+  uint32_t start = millis();
+  while (true) {
+    int32_t rem = (int32_t)timeoutMs - (int32_t)(millis() - start);
+    if (rem <= 0) return false;
+    int rx = nextRxByteBlocking((uint32_t)rem);
+    if (rx < 0) return false;
+    if (rx == (int)sentByte) {
+      return true;
+    }
+    // На адаптере без локального эхо уже пришёл байт от ЭБУ — не теряем его
+    if (pushedBackByte < 0) {
+      pushedBackByte = rx;
+    }
+    return false;
+  }
+}
+
+static void sendKwpAckByte(uint8_t rxByte) {
+  uint8_t comp = (uint8_t)(rxByte ^ 0xFF);
+  delay(1);
+  if (kklWriteBytes(&comp, 1)) {
+    eatTxEcho(comp, 60);
+  }
+}
+
+static void handleKwpConnect(uint8_t addr, uint16_t baud) {
+  kwpBlockSessionActive = true;
+  if (!usbDeviceReady) {
+    uint8_t rsp[7] = { PROTO_MAGIC, RSP_KWP_CONNECT, 0, 1, 0, 0, 0 };
+    tcpClient.write(rsp, sizeof(rsp));
+    tcpClient.flush();
+    return;
+  }
+
+  if (!execute5BaudInit(addr, baud)) {
+    uint8_t rsp[7] = { PROTO_MAGIC, RSP_KWP_CONNECT, 0, 2, 0, 0, 0 };
+    tcpClient.write(rsp, sizeof(rsp));
+    tcpClient.flush();
+    return;
+  }
+
+  uint8_t unexp[12];
+  uint8_t unexpCount = 0;
+  bool syncFound = false;
+  uint32_t syncStart = millis();
+
+  while (millis() - syncStart < 3200) {
+    int32_t rem = 3200 - (int32_t)(millis() - syncStart);
+    if (rem <= 0) break;
+    int b = nextRxByteBlocking((uint32_t)(rem < 200 ? rem : 200));
+    if (b == 0x55) {
+      syncFound = true;
+      break;
+    } else if (b >= 0 && unexpCount < sizeof(unexp)) {
+      unexp[unexpCount++] = (uint8_t)b;
+    }
+  }
+
+  if (!syncFound) {
+    uint8_t rsp[7 + 12];
+    rsp[0] = PROTO_MAGIC;
+    rsp[1] = RSP_KWP_CONNECT;
+    rsp[2] = 0; // fail
+    rsp[3] = 3; // no 0x55 sync
+    rsp[4] = 0;
+    rsp[5] = 0;
+    rsp[6] = unexpCount;
+    if (unexpCount > 0) memcpy(&rsp[7], unexp, unexpCount);
+    tcpClient.write(rsp, 7 + unexpCount);
+    tcpClient.flush();
+    return;
+  }
+
+  int kb1 = nextRxByteBlocking(1000);
+  if (kb1 < 0) {
+    uint8_t rsp[7] = { PROTO_MAGIC, RSP_KWP_CONNECT, 0, 4, 0, 0, 0 };
+    tcpClient.write(rsp, sizeof(rsp));
+    tcpClient.flush();
+    return;
+  }
+
+  int kb2 = nextRxByteBlocking(1000);
+  if (kb2 < 0) {
+    uint8_t rsp[7] = { PROTO_MAGIC, RSP_KWP_CONNECT, 0, 5, (uint8_t)kb1, 0, 0 };
+    tcpClient.write(rsp, sizeof(rsp));
+    tcpClient.flush();
+    return;
+  }
+
+  // Строго выдерживаем W4 (25..50 мс) на самой ESP32 без Wi-Fi задержек!
+  delay(30);
+  uint8_t compKb2 = (uint8_t)(kb2 ^ 0xFF);
+  bool wrote = kklWriteBytes(&compKb2, 1);
+  bool gotEcho = wrote ? eatTxEcho(compKb2, 80) : false;
+
+  uint8_t rsp[7] = {
+    PROTO_MAGIC,
+    RSP_KWP_CONNECT,
+    1,
+    (uint8_t)(gotEcho ? 1 : 0),
+    (uint8_t)kb1,
+    (uint8_t)kb2,
+    0
+  };
+  tcpClient.write(rsp, sizeof(rsp));
+  tcpClient.flush();
+}
+
+static void handleKwpRecvBlock(uint16_t timeoutMs) {
+  kwpBlockSessionActive = true;
+  int len = nextRxByteBlocking(timeoutMs);
+  if (len < 0) {
+    uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_BLOCK, 2, 0 }; // timeout waiting start
+    tcpClient.write(rsp, sizeof(rsp));
+    tcpClient.flush();
+    return;
+  }
+
+  if (len < 3 || len > 60) {
+    uint8_t raw[12];
+    uint8_t cnt = 0;
+    raw[cnt++] = (uint8_t)len;
+    uint32_t drainStart = millis();
+    while (cnt < sizeof(raw) && (millis() - drainStart) < 80) {
+      int extra = nextRxByteBlocking(25);
+      if (extra < 0) break;
+      raw[cnt++] = (uint8_t)extra;
+    }
+    uint8_t rsp[4 + 12];
+    rsp[0] = PROTO_MAGIC;
+    rsp[1] = RSP_KWP_BLOCK;
+    rsp[2] = 3; // unexpected length / sync retry
+    rsp[3] = cnt;
+    memcpy(&rsp[4], raw, cnt);
+    tcpClient.write(rsp, 4 + cnt);
+    tcpClient.flush();
+    return;
+  }
+
+  sendKwpAckByte((uint8_t)len);
+
+  int counter = nextRxByteBlocking(500);
+  if (counter < 0) {
+    uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_BLOCK, 4, 0 };
+    tcpClient.write(rsp, sizeof(rsp));
+    tcpClient.flush();
+    return;
+  }
+  sendKwpAckByte((uint8_t)counter);
+
+  int title = nextRxByteBlocking(500);
+  if (title < 0) {
+    uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_BLOCK, 4, 0 };
+    tcpClient.write(rsp, sizeof(rsp));
+    tcpClient.flush();
+    return;
+  }
+  sendKwpAckByte((uint8_t)title);
+
+  int dataLen = len - 3;
+  uint8_t payload[64];
+  payload[0] = (uint8_t)len;
+  payload[1] = (uint8_t)counter;
+  payload[2] = (uint8_t)title;
+
+  for (int i = 0; i < dataLen; i++) {
+    int d = nextRxByteBlocking(500);
+    if (d < 0) {
+      uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_BLOCK, 4, 0 };
+      tcpClient.write(rsp, sizeof(rsp));
+      tcpClient.flush();
+      return;
+    }
+    payload[3 + i] = (uint8_t)d;
+    sendKwpAckByte((uint8_t)d);
+  }
+
+  // Конец блока 0x03 (без ACK по стандарту KWP1281)
+  nextRxByteBlocking(450);
+  delay(5);
+
+  uint8_t hdr[4] = { PROTO_MAGIC, RSP_KWP_BLOCK, 1, (uint8_t)len };
+  tcpClient.write(hdr, 4);
+  tcpClient.write(payload, (size_t)len);
+  tcpClient.flush();
+}
+
+static void handleKwpSendBlock(const uint8_t* packet, uint8_t totalLen) {
+  kwpBlockSessionActive = true;
+  if (!usbDeviceReady || totalLen < 3 || totalLen > 64) {
+    uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_SEND_DONE, 0, 1 };
+    tcpClient.write(rsp, sizeof(rsp));
+    tcpClient.flush();
+    return;
+  }
+
+  delay(5); // W3 межблочная пауза
+
+  for (uint8_t idx = 0; idx < totalLen; idx++) {
+    uint8_t b = packet[idx];
+    uint8_t expectedComp = (uint8_t)(b ^ 0xFF);
+    bool byteAcked = false;
+
+    for (int attempt = 0; attempt < 4; attempt++) {
+      if (!kklWriteBytes(&b, 1)) break;
+
+      uint32_t start = millis();
+      bool gotEcho = false;
+      while ((millis() - start) < 280) {
+        int32_t rem = 280 - (int32_t)(millis() - start);
+        if (rem <= 0) break;
+        int rx = nextRxByteBlocking((uint32_t)rem);
+        if (rx < 0) break;
+        if (!gotEcho && rx == (int)b) {
+          gotEcho = true;
+          continue;
+        }
+        if (rx == (int)expectedComp) {
+          byteAcked = true;
+          break;
+        }
+        if (rx == (int)b) {
+          continue;
+        }
+      }
+      if (byteAcked) {
+        delay(2);
+        break;
+      }
+      delay(4);
+    }
+
+    if (!byteAcked) {
+      uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_SEND_DONE, 0, (uint8_t)(idx + 10) };
+      tcpClient.write(rsp, sizeof(rsp));
+      tcpClient.flush();
+      return;
+    }
+  }
+
+  uint8_t endB = 0x03;
+  if (kklWriteBytes(&endB, 1)) {
+    eatTxEcho(0x03, 60);
+  }
+  delay(5);
+
+  uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_SEND_DONE, 1, 0 };
+  tcpClient.write(rsp, sizeof(rsp));
+  tcpClient.flush();
+}
+
 static void forwardUsbRxToTcp() {
   if (!tcpClient || !tcpClient.connected()) return;
   uint8_t buf[240];
@@ -6957,6 +7552,7 @@ static void handleIncomingTcpCommands() {
 
     switch (cmd) {
       case CMD_5BAUD_INIT: {
+        kwpBlockSessionActive = false;
         int addr = readTcpByteBlocking();
         int bHi = readTcpByteBlocking();
         int bLo = readTcpByteBlocking();
@@ -6973,6 +7569,7 @@ static void handleIncomingTcpCommands() {
       }
 
       case CMD_TX_DATA: {
+        kwpBlockSessionActive = false;
         int len = readTcpByteBlocking();
         if (len <= 0 || len > 240) break;
         uint8_t txBuf[240];
@@ -6996,6 +7593,41 @@ static void handleIncomingTcpCommands() {
 
       case CMD_PING_INFO: {
         sendTcpInfoResponse();
+        break;
+      }
+
+      case CMD_KWP_CONNECT: {
+        int addr = readTcpByteBlocking();
+        int bHi = readTcpByteBlocking();
+        int bLo = readTcpByteBlocking();
+        if (addr < 0 || bHi < 0 || bLo < 0) break;
+        uint16_t baud = ((uint16_t)(bHi & 0xFF) << 8) | (uint16_t)(bLo & 0xFF);
+        handleKwpConnect((uint8_t)addr, baud);
+        break;
+      }
+
+      case CMD_KWP_RECV_BLOCK: {
+        int tHi = readTcpByteBlocking();
+        int tLo = readTcpByteBlocking();
+        if (tHi < 0 || tLo < 0) break;
+        uint16_t timeoutMs = ((uint16_t)(tHi & 0xFF) << 8) | (uint16_t)(tLo & 0xFF);
+        handleKwpRecvBlock(timeoutMs);
+        break;
+      }
+
+      case CMD_KWP_SEND_BLOCK: {
+        int totalLen = readTcpByteBlocking();
+        if (totalLen < 3 || totalLen > 64) break;
+        uint8_t pkt[64];
+        bool complete = true;
+        for (int i = 0; i < totalLen; i++) {
+          int b = readTcpByteBlocking();
+          if (b < 0) { complete = false; break; }
+          pkt[i] = (uint8_t)b;
+        }
+        if (complete) {
+          handleKwpSendBlock(pkt, (uint8_t)totalLen);
+        }
         break;
       }
     }
@@ -7080,6 +7712,7 @@ void loop() {
       }
       tcpClient = newClient;
       tcpClient.setNoDelay(true);
+      kwpBlockSessionActive = false;
       clearRxRing();
       Serial.println("Android клиент подключён по Wi-Fi!");
     }
@@ -7087,16 +7720,20 @@ void loop() {
 
   if (tcpClient && tcpClient.connected()) {
     handleIncomingTcpCommands();
-    forwardUsbRxToTcp();
-    if (!tcpClient.available() && rxHead == rxTail) {
+    if (!kwpBlockSessionActive) {
+      forwardUsbRxToTcp();
+    }
+    if (!tcpClient.available() && rxHead == rxTail && pushedBackByte < 0) {
       delay(1);
     }
   } else if (tcpClient) {
     tcpClient.stop();
+    kwpBlockSessionActive = false;
     if (usbDeviceReady) kklSetBreak(false);
     Serial.println("Android клиент отключён.");
     delay(1);
   } else {
+    kwpBlockSessionActive = false;
     delay(1);
   }
 }

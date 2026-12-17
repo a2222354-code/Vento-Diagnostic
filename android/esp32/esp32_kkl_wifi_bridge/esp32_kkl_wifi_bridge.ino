@@ -42,15 +42,21 @@ static const char* STA_SSID = "YOUR_ROUTER_SSID";
 static const char* STA_PASS = "YOUR_ROUTER_PASS";
 
 // ================= БИНАРНЫЙ ПРОТОКОЛ =================
-#define PROTO_MAGIC     0xAA
-#define CMD_5BAUD_INIT  0x01
-#define CMD_TX_DATA     0x02
-#define CMD_CLEAR_BUF   0x03
-#define CMD_PING_INFO   0x04
+#define PROTO_MAGIC        0xAA
+#define CMD_5BAUD_INIT     0x01
+#define CMD_TX_DATA        0x02
+#define CMD_CLEAR_BUF      0x03
+#define CMD_PING_INFO      0x04
+#define CMD_KWP_CONNECT    0x05
+#define CMD_KWP_RECV_BLOCK 0x06
+#define CMD_KWP_SEND_BLOCK 0x07
 
-#define RSP_5BAUD_DONE  0x81
-#define RSP_RX_DATA     0x82
-#define RSP_INFO        0x84
+#define RSP_5BAUD_DONE     0x81
+#define RSP_RX_DATA        0x82
+#define RSP_INFO           0x84
+#define RSP_KWP_CONNECT    0x85
+#define RSP_KWP_BLOCK      0x86
+#define RSP_KWP_SEND_DONE  0x87
 
 enum KklChipType {
   CHIP_NONE = 0,
@@ -91,6 +97,8 @@ static uint8_t rxRing[RX_RING_SIZE];
 static volatile uint16_t rxHead = 0;
 static volatile uint16_t rxTail = 0;
 static portMUX_TYPE rxMux = portMUX_INITIALIZER_UNLOCKED;
+static int pushedBackByte = -1;
+static volatile bool kwpBlockSessionActive = false;
 
 static void pushRxBytes(const uint8_t* data, size_t len) {
   if (len == 0) return;
@@ -107,6 +115,10 @@ static void pushRxBytes(const uint8_t* data, size_t len) {
 
 static size_t popRxBytes(uint8_t* out, size_t maxLen) {
   size_t count = 0;
+  if (pushedBackByte >= 0 && count < maxLen) {
+    out[count++] = (uint8_t)pushedBackByte;
+    pushedBackByte = -1;
+  }
   portENTER_CRITICAL(&rxMux);
   while (rxTail != rxHead && count < maxLen) {
     out[count++] = rxRing[rxTail];
@@ -117,6 +129,7 @@ static size_t popRxBytes(uint8_t* out, size_t maxLen) {
 }
 
 static void clearRxRing() {
+  pushedBackByte = -1;
   portENTER_CRITICAL(&rxMux);
   rxHead = 0;
   rxTail = 0;
@@ -573,6 +586,280 @@ static void sendTcp5BaudResponse(bool ok, uint8_t errCode) {
   tcpClient.flush();
 }
 
+static int nextRxByteBlocking(uint32_t timeoutMs) {
+  if (pushedBackByte >= 0) {
+    int b = pushedBackByte;
+    pushedBackByte = -1;
+    return b;
+  }
+  uint32_t start = millis();
+  while (true) {
+    uint8_t b = 0;
+    if (popRxBytes(&b, 1) == 1) {
+      return (int)b;
+    }
+    if (!usbDeviceReady || !tcpClient || !tcpClient.connected()) {
+      return -1;
+    }
+    if (millis() - start >= timeoutMs) {
+      return -1;
+    }
+    delay(1);
+  }
+}
+
+static bool eatTxEcho(uint8_t sentByte, uint32_t timeoutMs) {
+  uint32_t start = millis();
+  while (true) {
+    int32_t rem = (int32_t)timeoutMs - (int32_t)(millis() - start);
+    if (rem <= 0) return false;
+    int rx = nextRxByteBlocking((uint32_t)rem);
+    if (rx < 0) return false;
+    if (rx == (int)sentByte) {
+      return true;
+    }
+    // На адаптере без локального эхо уже пришёл байт от ЭБУ — не теряем его
+    if (pushedBackByte < 0) {
+      pushedBackByte = rx;
+    }
+    return false;
+  }
+}
+
+static void sendKwpAckByte(uint8_t rxByte) {
+  uint8_t comp = (uint8_t)(rxByte ^ 0xFF);
+  delay(1);
+  if (kklWriteBytes(&comp, 1)) {
+    eatTxEcho(comp, 60);
+  }
+}
+
+static void handleKwpConnect(uint8_t addr, uint16_t baud) {
+  kwpBlockSessionActive = true;
+  if (!usbDeviceReady) {
+    uint8_t rsp[7] = { PROTO_MAGIC, RSP_KWP_CONNECT, 0, 1, 0, 0, 0 };
+    tcpClient.write(rsp, sizeof(rsp));
+    tcpClient.flush();
+    return;
+  }
+
+  if (!execute5BaudInit(addr, baud)) {
+    uint8_t rsp[7] = { PROTO_MAGIC, RSP_KWP_CONNECT, 0, 2, 0, 0, 0 };
+    tcpClient.write(rsp, sizeof(rsp));
+    tcpClient.flush();
+    return;
+  }
+
+  uint8_t unexp[12];
+  uint8_t unexpCount = 0;
+  bool syncFound = false;
+  uint32_t syncStart = millis();
+
+  while (millis() - syncStart < 3200) {
+    int32_t rem = 3200 - (int32_t)(millis() - syncStart);
+    if (rem <= 0) break;
+    int b = nextRxByteBlocking((uint32_t)(rem < 200 ? rem : 200));
+    if (b == 0x55) {
+      syncFound = true;
+      break;
+    } else if (b >= 0 && unexpCount < sizeof(unexp)) {
+      unexp[unexpCount++] = (uint8_t)b;
+    }
+  }
+
+  if (!syncFound) {
+    uint8_t rsp[7 + 12];
+    rsp[0] = PROTO_MAGIC;
+    rsp[1] = RSP_KWP_CONNECT;
+    rsp[2] = 0; // fail
+    rsp[3] = 3; // no 0x55 sync
+    rsp[4] = 0;
+    rsp[5] = 0;
+    rsp[6] = unexpCount;
+    if (unexpCount > 0) memcpy(&rsp[7], unexp, unexpCount);
+    tcpClient.write(rsp, 7 + unexpCount);
+    tcpClient.flush();
+    return;
+  }
+
+  int kb1 = nextRxByteBlocking(1000);
+  if (kb1 < 0) {
+    uint8_t rsp[7] = { PROTO_MAGIC, RSP_KWP_CONNECT, 0, 4, 0, 0, 0 };
+    tcpClient.write(rsp, sizeof(rsp));
+    tcpClient.flush();
+    return;
+  }
+
+  int kb2 = nextRxByteBlocking(1000);
+  if (kb2 < 0) {
+    uint8_t rsp[7] = { PROTO_MAGIC, RSP_KWP_CONNECT, 0, 5, (uint8_t)kb1, 0, 0 };
+    tcpClient.write(rsp, sizeof(rsp));
+    tcpClient.flush();
+    return;
+  }
+
+  // Строго выдерживаем W4 (25..50 мс) на самой ESP32 без Wi-Fi задержек!
+  delay(30);
+  uint8_t compKb2 = (uint8_t)(kb2 ^ 0xFF);
+  bool wrote = kklWriteBytes(&compKb2, 1);
+  bool gotEcho = wrote ? eatTxEcho(compKb2, 80) : false;
+
+  uint8_t rsp[7] = {
+    PROTO_MAGIC,
+    RSP_KWP_CONNECT,
+    1,
+    (uint8_t)(gotEcho ? 1 : 0),
+    (uint8_t)kb1,
+    (uint8_t)kb2,
+    0
+  };
+  tcpClient.write(rsp, sizeof(rsp));
+  tcpClient.flush();
+}
+
+static void handleKwpRecvBlock(uint16_t timeoutMs) {
+  kwpBlockSessionActive = true;
+  int len = nextRxByteBlocking(timeoutMs);
+  if (len < 0) {
+    uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_BLOCK, 2, 0 }; // timeout waiting start
+    tcpClient.write(rsp, sizeof(rsp));
+    tcpClient.flush();
+    return;
+  }
+
+  if (len < 3 || len > 60) {
+    uint8_t raw[12];
+    uint8_t cnt = 0;
+    raw[cnt++] = (uint8_t)len;
+    uint32_t drainStart = millis();
+    while (cnt < sizeof(raw) && (millis() - drainStart) < 80) {
+      int extra = nextRxByteBlocking(25);
+      if (extra < 0) break;
+      raw[cnt++] = (uint8_t)extra;
+    }
+    uint8_t rsp[4 + 12];
+    rsp[0] = PROTO_MAGIC;
+    rsp[1] = RSP_KWP_BLOCK;
+    rsp[2] = 3; // unexpected length / sync retry
+    rsp[3] = cnt;
+    memcpy(&rsp[4], raw, cnt);
+    tcpClient.write(rsp, 4 + cnt);
+    tcpClient.flush();
+    return;
+  }
+
+  sendKwpAckByte((uint8_t)len);
+
+  int counter = nextRxByteBlocking(500);
+  if (counter < 0) {
+    uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_BLOCK, 4, 0 };
+    tcpClient.write(rsp, sizeof(rsp));
+    tcpClient.flush();
+    return;
+  }
+  sendKwpAckByte((uint8_t)counter);
+
+  int title = nextRxByteBlocking(500);
+  if (title < 0) {
+    uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_BLOCK, 4, 0 };
+    tcpClient.write(rsp, sizeof(rsp));
+    tcpClient.flush();
+    return;
+  }
+  sendKwpAckByte((uint8_t)title);
+
+  int dataLen = len - 3;
+  uint8_t payload[64];
+  payload[0] = (uint8_t)len;
+  payload[1] = (uint8_t)counter;
+  payload[2] = (uint8_t)title;
+
+  for (int i = 0; i < dataLen; i++) {
+    int d = nextRxByteBlocking(500);
+    if (d < 0) {
+      uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_BLOCK, 4, 0 };
+      tcpClient.write(rsp, sizeof(rsp));
+      tcpClient.flush();
+      return;
+    }
+    payload[3 + i] = (uint8_t)d;
+    sendKwpAckByte((uint8_t)d);
+  }
+
+  // Конец блока 0x03 (без ACK по стандарту KWP1281)
+  nextRxByteBlocking(450);
+  delay(5);
+
+  uint8_t hdr[4] = { PROTO_MAGIC, RSP_KWP_BLOCK, 1, (uint8_t)len };
+  tcpClient.write(hdr, 4);
+  tcpClient.write(payload, (size_t)len);
+  tcpClient.flush();
+}
+
+static void handleKwpSendBlock(const uint8_t* packet, uint8_t totalLen) {
+  kwpBlockSessionActive = true;
+  if (!usbDeviceReady || totalLen < 3 || totalLen > 64) {
+    uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_SEND_DONE, 0, 1 };
+    tcpClient.write(rsp, sizeof(rsp));
+    tcpClient.flush();
+    return;
+  }
+
+  delay(5); // W3 межблочная пауза
+
+  for (uint8_t idx = 0; idx < totalLen; idx++) {
+    uint8_t b = packet[idx];
+    uint8_t expectedComp = (uint8_t)(b ^ 0xFF);
+    bool byteAcked = false;
+
+    for (int attempt = 0; attempt < 4; attempt++) {
+      if (!kklWriteBytes(&b, 1)) break;
+
+      uint32_t start = millis();
+      bool gotEcho = false;
+      while ((millis() - start) < 280) {
+        int32_t rem = 280 - (int32_t)(millis() - start);
+        if (rem <= 0) break;
+        int rx = nextRxByteBlocking((uint32_t)rem);
+        if (rx < 0) break;
+        if (!gotEcho && rx == (int)b) {
+          gotEcho = true;
+          continue;
+        }
+        if (rx == (int)expectedComp) {
+          byteAcked = true;
+          break;
+        }
+        if (rx == (int)b) {
+          continue;
+        }
+      }
+      if (byteAcked) {
+        delay(2);
+        break;
+      }
+      delay(4);
+    }
+
+    if (!byteAcked) {
+      uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_SEND_DONE, 0, (uint8_t)(idx + 10) };
+      tcpClient.write(rsp, sizeof(rsp));
+      tcpClient.flush();
+      return;
+    }
+  }
+
+  uint8_t endB = 0x03;
+  if (kklWriteBytes(&endB, 1)) {
+    eatTxEcho(0x03, 60);
+  }
+  delay(5);
+
+  uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_SEND_DONE, 1, 0 };
+  tcpClient.write(rsp, sizeof(rsp));
+  tcpClient.flush();
+}
+
 static void forwardUsbRxToTcp() {
   if (!tcpClient || !tcpClient.connected()) return;
   uint8_t buf[240];
@@ -607,6 +894,7 @@ static void handleIncomingTcpCommands() {
 
     switch (cmd) {
       case CMD_5BAUD_INIT: {
+        kwpBlockSessionActive = false;
         int addr = readTcpByteBlocking();
         int bHi = readTcpByteBlocking();
         int bLo = readTcpByteBlocking();
@@ -623,6 +911,7 @@ static void handleIncomingTcpCommands() {
       }
 
       case CMD_TX_DATA: {
+        kwpBlockSessionActive = false;
         int len = readTcpByteBlocking();
         if (len <= 0 || len > 240) break;
         uint8_t txBuf[240];
@@ -646,6 +935,41 @@ static void handleIncomingTcpCommands() {
 
       case CMD_PING_INFO: {
         sendTcpInfoResponse();
+        break;
+      }
+
+      case CMD_KWP_CONNECT: {
+        int addr = readTcpByteBlocking();
+        int bHi = readTcpByteBlocking();
+        int bLo = readTcpByteBlocking();
+        if (addr < 0 || bHi < 0 || bLo < 0) break;
+        uint16_t baud = ((uint16_t)(bHi & 0xFF) << 8) | (uint16_t)(bLo & 0xFF);
+        handleKwpConnect((uint8_t)addr, baud);
+        break;
+      }
+
+      case CMD_KWP_RECV_BLOCK: {
+        int tHi = readTcpByteBlocking();
+        int tLo = readTcpByteBlocking();
+        if (tHi < 0 || tLo < 0) break;
+        uint16_t timeoutMs = ((uint16_t)(tHi & 0xFF) << 8) | (uint16_t)(tLo & 0xFF);
+        handleKwpRecvBlock(timeoutMs);
+        break;
+      }
+
+      case CMD_KWP_SEND_BLOCK: {
+        int totalLen = readTcpByteBlocking();
+        if (totalLen < 3 || totalLen > 64) break;
+        uint8_t pkt[64];
+        bool complete = true;
+        for (int i = 0; i < totalLen; i++) {
+          int b = readTcpByteBlocking();
+          if (b < 0) { complete = false; break; }
+          pkt[i] = (uint8_t)b;
+        }
+        if (complete) {
+          handleKwpSendBlock(pkt, (uint8_t)totalLen);
+        }
         break;
       }
     }
@@ -730,6 +1054,7 @@ void loop() {
       }
       tcpClient = newClient;
       tcpClient.setNoDelay(true);
+      kwpBlockSessionActive = false;
       clearRxRing();
       Serial.println("Android клиент подключён по Wi-Fi!");
     }
@@ -737,16 +1062,20 @@ void loop() {
 
   if (tcpClient && tcpClient.connected()) {
     handleIncomingTcpCommands();
-    forwardUsbRxToTcp();
-    if (!tcpClient.available() && rxHead == rxTail) {
+    if (!kwpBlockSessionActive) {
+      forwardUsbRxToTcp();
+    }
+    if (!tcpClient.available() && rxHead == rxTail && pushedBackByte < 0) {
       delay(1);
     }
   } else if (tcpClient) {
     tcpClient.stop();
+    kwpBlockSessionActive = false;
     if (usbDeviceReady) kklSetBreak(false);
     Serial.println("Android клиент отключён.");
     delay(1);
   } else {
+    kwpBlockSessionActive = false;
     delay(1);
   }
 }

@@ -1,5 +1,30 @@
 package com.vag.kw1281
 
+data class KwpHandshakeResult(
+    val success: Boolean,
+    val kb1: Int = -1,
+    val kb2: Int = -1,
+    val txEchoOk: Boolean = true
+)
+
+data class KwpRawBlock(
+    val len: Int,
+    val counter: Int,
+    val title: Int,
+    val data: ByteArray
+)
+
+enum class KwpFastBlockOutcome {
+    NOT_SUPPORTED,
+    OK,
+    FAILED
+}
+
+data class KwpFastBlockResult(
+    val outcome: KwpFastBlockOutcome,
+    val block: KwpRawBlock? = null
+)
+
 /**
  * Общий транспортный интерфейс шины K-Line для протокола KWP1281.
  * Позволяет работать как напрямую через USB-OTG (FTDI/CH340),
@@ -14,6 +39,24 @@ interface KLineTransport {
         targetBaud: Int = 9600,
         onLog: (String) -> Unit
     ): Boolean
+
+    suspend fun connect5BaudWithHandshake(
+        address: Int = 0x01,
+        targetBaud: Int = 9600,
+        onLog: (String) -> Unit
+    ): KwpHandshakeResult? = null
+
+    suspend fun receiveKwpBlockFast(
+        timeoutMs: Int,
+        onLog: (String) -> Unit = {}
+    ): KwpFastBlockResult = KwpFastBlockResult(KwpFastBlockOutcome.NOT_SUPPORTED)
+
+    suspend fun sendKwpBlockFast(
+        counter: Int,
+        title: Int,
+        payload: ByteArray,
+        onLog: (String) -> Unit = {}
+    ): Boolean? = null
 
     suspend fun readByte(timeoutMs: Int): Int
 
