@@ -22,7 +22,9 @@ enum class KwpFastBlockOutcome {
 
 data class KwpFastBlockResult(
     val outcome: KwpFastBlockOutcome,
-    val block: KwpRawBlock? = null
+    val block: KwpRawBlock? = null,
+    val autoAckSent: Boolean = false,
+    val autoAckFailed: Boolean = false
 )
 
 /**
@@ -48,6 +50,7 @@ interface KLineTransport {
 
     suspend fun receiveKwpBlockFast(
         timeoutMs: Int,
+        autoAckIfNot09: Boolean = false,
         onLog: (String) -> Unit = {}
     ): KwpFastBlockResult = KwpFastBlockResult(KwpFastBlockOutcome.NOT_SUPPORTED)
 

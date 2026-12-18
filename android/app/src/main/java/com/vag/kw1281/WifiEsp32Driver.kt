@@ -76,6 +76,12 @@ class WifiEsp32Driver(
         val payload: ByteArray
     )
 
+    private data class EspSendRsp(
+        val ok: Boolean,
+        val errCode: Int,
+        val extra: ByteArray
+    )
+
     @Volatile
     private var pendingKwpConnectResult: CompletableDeferred<EspConnectRsp>? = null
 
@@ -83,7 +89,7 @@ class WifiEsp32Driver(
     private var pendingKwpBlockResult: CompletableDeferred<EspBlockRsp>? = null
 
     @Volatile
-    private var pendingKwpSendResult: CompletableDeferred<Pair<Boolean, Int>>? = null
+    private var pendingKwpSendResult: CompletableDeferred<EspSendRsp>? = null
 
     override var lastError: String? = null
         private set
@@ -251,8 +257,16 @@ class WifiEsp32Driver(
                     RSP_KWP_SEND_DONE -> {
                         val status = input.read()
                         val errInfo = input.read()
-                        if (status < 0 || errInfo < 0) break
-                        pendingKwpSendResult?.complete((status == 1) to errInfo)
+                        val extraLen = input.read()
+                        if (status < 0 || errInfo < 0 || extraLen < 0) break
+                        val extra = ByteArray(extraLen)
+                        var offset = 0
+                        while (offset < extraLen) {
+                            val r = input.read(extra, offset, extraLen - offset)
+                            if (r < 0) return
+                            offset += r
+                        }
+                        pendingKwpSendResult?.complete(EspSendRsp(status == 1, errInfo, extra))
                     }
                 }
             }
@@ -413,8 +427,20 @@ class WifiEsp32Driver(
         KwpHandshakeResult(success = true, kb1 = res.kb1, kb2 = res.kb2, txEchoOk = echoOk)
     }
 
+    private fun formatSendErrorDetail(errCode: Int, extra: ByteArray): String {
+        if (extra.size < 2) return "код $errCode"
+        val sentB = extra[0].toInt() and 0xFF
+        val gotEcho = extra[1].toInt() == 1
+        val echoTxt = if (gotEcho) "OK" else "НЕТ"
+        val rxTxt = if (extra.size > 2) {
+            extra.copyOfRange(2, extra.size).joinToString(" ") { "0x%02X".format(it.toInt() and 0xFF) }
+        } else "пусто"
+        return "код $errCode, TX=0x%02X, эхо=$echoTxt, RX=[$rxTxt]".format(sentB)
+    }
+
     override suspend fun receiveKwpBlockFast(
         timeoutMs: Int,
+        autoAckIfNot09: Boolean,
         onLog: (String) -> Unit
     ): KwpFastBlockResult = withContext(Dispatchers.IO) {
         if (!isOpen) return@withContext KwpFastBlockResult(KwpFastBlockOutcome.FAILED)
@@ -422,18 +448,20 @@ class WifiEsp32Driver(
         val deferred = CompletableDeferred<EspBlockRsp>()
         pendingKwpBlockResult = deferred
         val tClamped = timeoutMs.coerceIn(100, 10000)
+        val flags = if (autoAckIfNot09) 1 else 0
         val frame = byteArrayOf(
             MAGIC.toByte(),
             CMD_KWP_RECV_BLOCK.toByte(),
             ((tClamped shr 8) and 0xFF).toByte(),
-            (tClamped and 0xFF).toByte()
+            (tClamped and 0xFF).toByte(),
+            flags.toByte()
         )
         if (!sendFrame(frame)) {
             pendingKwpBlockResult = null
             return@withContext KwpFastBlockResult(KwpFastBlockOutcome.FAILED)
         }
 
-        val res = withTimeoutOrNull((tClamped + 1500).toLong()) { deferred.await() }
+        val res = withTimeoutOrNull((tClamped + 2500).toLong()) { deferred.await() }
         pendingKwpBlockResult = null
 
         if (res == null) {
@@ -448,7 +476,13 @@ class WifiEsp32Driver(
                 val counter = res.payload[1].toInt() and 0xFF
                 val title = res.payload[2].toInt() and 0xFF
                 val data = if (res.payload.size > 3) res.payload.copyOfRange(3, res.payload.size) else ByteArray(0)
-                KwpFastBlockResult(KwpFastBlockOutcome.OK, KwpRawBlock(len, counter, title, data))
+                val acked = autoAckIfNot09 && title != 0x09
+                KwpFastBlockResult(
+                    outcome = KwpFastBlockOutcome.OK,
+                    block = KwpRawBlock(len, counter, title, data),
+                    autoAckSent = acked,
+                    autoAckFailed = false
+                )
             }
             2 -> {
                 onLog("ЭБУ не начал передачу блока (таймаут ожидания).")
@@ -463,6 +497,34 @@ class WifiEsp32Driver(
                 onLog("Обрыв приёма блока в середине (таймаут байта).")
                 KwpFastBlockResult(KwpFastBlockOutcome.FAILED)
             }
+            5 -> {
+                val p = res.payload
+                if (p.isEmpty()) return@withContext KwpFastBlockResult(KwpFastBlockOutcome.FAILED)
+                val bLen = p[0].toInt() and 0xFF
+                if (bLen < 3 || p.size < 1 + bLen + 4) {
+                    onLog("Сбой локального ACK 0x09 на ESP32.")
+                    return@withContext KwpFastBlockResult(KwpFastBlockOutcome.FAILED)
+                }
+                val cnt = p[2].toInt() and 0xFF
+                val title = p[3].toInt() and 0xFF
+                val data = if (bLen > 3) p.copyOfRange(4, 1 + bLen) else ByteArray(0)
+                val off = 1 + bLen
+                val sendErr = p[off].toInt() and 0xFF
+                val sentB = p[off + 1]
+                val gotEcho = p[off + 2]
+                val rxCapLen = p[off + 3].toInt() and 0xFF
+                val rxCap = if (rxCapLen > 0 && p.size >= off + 4 + rxCapLen) {
+                    p.copyOfRange(off + 4, off + 4 + rxCapLen)
+                } else ByteArray(0)
+                val detail = formatSendErrorDetail(sendErr, byteArrayOf(sentB, gotEcho) + rxCap)
+                onLog("Сбой локального ACK 0x09 (W3=8мс, $detail).")
+                KwpFastBlockResult(
+                    outcome = KwpFastBlockOutcome.OK,
+                    block = KwpRawBlock(bLen, cnt, title, data),
+                    autoAckSent = false,
+                    autoAckFailed = true
+                )
+            }
             else -> KwpFastBlockResult(KwpFastBlockOutcome.FAILED)
         }
     }
@@ -475,7 +537,7 @@ class WifiEsp32Driver(
     ): Boolean? = withContext(Dispatchers.IO) {
         if (!isOpen) return@withContext false
         val totalLen = (3 + payload.size).coerceAtMost(64)
-        val deferred = CompletableDeferred<Pair<Boolean, Int>>()
+        val deferred = CompletableDeferred<EspSendRsp>()
         pendingKwpSendResult = deferred
 
         val frame = ByteArray(3 + totalLen)
@@ -497,8 +559,13 @@ class WifiEsp32Driver(
         val res = withTimeoutOrNull(3500L) { deferred.await() }
         pendingKwpSendResult = null
 
-        if (res == null || !res.first) {
-            onLog("Сбой передачи блока на ESP32 (код ${res?.second ?: -1}).")
+        if (res == null) {
+            onLog("Таймаут TCP при передаче блока на ESP32.")
+            return@withContext false
+        }
+        if (!res.ok) {
+            val detail = formatSendErrorDetail(res.errCode, res.extra)
+            onLog("Сбой передачи блока на ESP32 ($detail).")
             return@withContext false
         }
         true

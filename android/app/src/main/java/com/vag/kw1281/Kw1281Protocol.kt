@@ -362,7 +362,26 @@ class Kw1281Protocol(private val driver: KLineTransport) {
     private suspend fun readIdentificationBlocks(onLog: (String) -> Unit): Boolean {
         var blocksRead = 0
         while (blocksRead < 10) {
-            val block = receiveBlockInternal(2000) ?: break
+            val fastRes = driver.receiveKwpBlockFast(2000, autoAckIfNot09 = true) { msg ->
+                onLog(msg)
+            }
+            val block: KwBlock
+            var alreadyAcked = false
+            var autoAckFailed = false
+
+            when (fastRes.outcome) {
+                KwpFastBlockOutcome.OK -> {
+                    val rb = fastRes.block ?: break
+                    blockCounter = rb.counter
+                    block = KwBlock(rb.len, rb.counter, rb.title, rb.data)
+                    alreadyAcked = fastRes.autoAckSent
+                    autoAckFailed = fastRes.autoAckFailed
+                }
+                KwpFastBlockOutcome.FAILED -> break
+                KwpFastBlockOutcome.NOT_SUPPORTED -> {
+                    block = receiveBlockInternal(2000) ?: break
+                }
+            }
             blocksRead++
 
             if (block.title == 0xF6 || block.title == 0x00) {
@@ -373,12 +392,16 @@ class Kw1281Protocol(private val driver: KLineTransport) {
                     3 -> { ecuExtra = text; onLog("Кодировка: $text") }
                     else -> if (text.isNotEmpty()) onLog("Инфо: $text")
                 }
-                if (!sendBlockInternal(0x09)) return false
+                if (autoAckFailed) return false
+                if (!alreadyAcked && !sendBlockInternal(0x09)) return false
             } else if (block.title == 0x09) {
                 // Конец паспорта, очередь тестера
                 return true
             } else {
-                if (!sendBlockInternal(0x09)) return false
+                val hex = block.data.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
+                onLog("Блок #$blocksRead (title=0x%02X, len=${block.length}, cnt=0x%02X): [$hex]".format(block.title, block.counter))
+                if (autoAckFailed) return false
+                if (!alreadyAcked && !sendBlockInternal(0x09)) return false
             }
         }
         return ecuPartNumber.isNotEmpty()
@@ -414,7 +437,7 @@ class Kw1281Protocol(private val driver: KLineTransport) {
     }
 
     private suspend fun receiveBlockInternal(timeoutMs: Int = 1500): KwBlock? {
-        val fastRes = driver.receiveKwpBlockFast(timeoutMs) { msg ->
+        val fastRes = driver.receiveKwpBlockFast(timeoutMs, autoAckIfNot09 = false) { msg ->
             sessionLogger?.invoke(msg)
         }
         when (fastRes.outcome) {

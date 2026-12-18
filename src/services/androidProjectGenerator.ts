@@ -194,7 +194,9 @@ enum class KwpFastBlockOutcome {
 
 data class KwpFastBlockResult(
     val outcome: KwpFastBlockOutcome,
-    val block: KwpRawBlock? = null
+    val block: KwpRawBlock? = null,
+    val autoAckSent: Boolean = false,
+    val autoAckFailed: Boolean = false
 )
 
 /**
@@ -220,6 +222,7 @@ interface KLineTransport {
 
     suspend fun receiveKwpBlockFast(
         timeoutMs: Int,
+        autoAckIfNot09: Boolean = false,
         onLog: (String) -> Unit = {}
     ): KwpFastBlockResult = KwpFastBlockResult(KwpFastBlockOutcome.NOT_SUPPORTED)
 
@@ -331,6 +334,12 @@ class WifiEsp32Driver(
         val payload: ByteArray
     )
 
+    private data class EspSendRsp(
+        val ok: Boolean,
+        val errCode: Int,
+        val extra: ByteArray
+    )
+
     @Volatile
     private var pendingKwpConnectResult: CompletableDeferred<EspConnectRsp>? = null
 
@@ -338,7 +347,7 @@ class WifiEsp32Driver(
     private var pendingKwpBlockResult: CompletableDeferred<EspBlockRsp>? = null
 
     @Volatile
-    private var pendingKwpSendResult: CompletableDeferred<Pair<Boolean, Int>>? = null
+    private var pendingKwpSendResult: CompletableDeferred<EspSendRsp>? = null
 
     override var lastError: String? = null
         private set
@@ -506,8 +515,16 @@ class WifiEsp32Driver(
                     RSP_KWP_SEND_DONE -> {
                         val status = input.read()
                         val errInfo = input.read()
-                        if (status < 0 || errInfo < 0) break
-                        pendingKwpSendResult?.complete((status == 1) to errInfo)
+                        val extraLen = input.read()
+                        if (status < 0 || errInfo < 0 || extraLen < 0) break
+                        val extra = ByteArray(extraLen)
+                        var offset = 0
+                        while (offset < extraLen) {
+                            val r = input.read(extra, offset, extraLen - offset)
+                            if (r < 0) return
+                            offset += r
+                        }
+                        pendingKwpSendResult?.complete(EspSendRsp(status == 1, errInfo, extra))
                     }
                 }
             }
@@ -668,8 +685,20 @@ class WifiEsp32Driver(
         KwpHandshakeResult(success = true, kb1 = res.kb1, kb2 = res.kb2, txEchoOk = echoOk)
     }
 
+    private fun formatSendErrorDetail(errCode: Int, extra: ByteArray): String {
+        if (extra.size < 2) return "код $errCode"
+        val sentB = extra[0].toInt() and 0xFF
+        val gotEcho = extra[1].toInt() == 1
+        val echoTxt = if (gotEcho) "OK" else "НЕТ"
+        val rxTxt = if (extra.size > 2) {
+            extra.copyOfRange(2, extra.size).joinToString(" ") { "0x%02X".format(it.toInt() and 0xFF) }
+        } else "пусто"
+        return "код $errCode, TX=0x%02X, эхо=$echoTxt, RX=[$rxTxt]".format(sentB)
+    }
+
     override suspend fun receiveKwpBlockFast(
         timeoutMs: Int,
+        autoAckIfNot09: Boolean,
         onLog: (String) -> Unit
     ): KwpFastBlockResult = withContext(Dispatchers.IO) {
         if (!isOpen) return@withContext KwpFastBlockResult(KwpFastBlockOutcome.FAILED)
@@ -677,18 +706,20 @@ class WifiEsp32Driver(
         val deferred = CompletableDeferred<EspBlockRsp>()
         pendingKwpBlockResult = deferred
         val tClamped = timeoutMs.coerceIn(100, 10000)
+        val flags = if (autoAckIfNot09) 1 else 0
         val frame = byteArrayOf(
             MAGIC.toByte(),
             CMD_KWP_RECV_BLOCK.toByte(),
             ((tClamped shr 8) and 0xFF).toByte(),
-            (tClamped and 0xFF).toByte()
+            (tClamped and 0xFF).toByte(),
+            flags.toByte()
         )
         if (!sendFrame(frame)) {
             pendingKwpBlockResult = null
             return@withContext KwpFastBlockResult(KwpFastBlockOutcome.FAILED)
         }
 
-        val res = withTimeoutOrNull((tClamped + 1500).toLong()) { deferred.await() }
+        val res = withTimeoutOrNull((tClamped + 2500).toLong()) { deferred.await() }
         pendingKwpBlockResult = null
 
         if (res == null) {
@@ -703,7 +734,13 @@ class WifiEsp32Driver(
                 val counter = res.payload[1].toInt() and 0xFF
                 val title = res.payload[2].toInt() and 0xFF
                 val data = if (res.payload.size > 3) res.payload.copyOfRange(3, res.payload.size) else ByteArray(0)
-                KwpFastBlockResult(KwpFastBlockOutcome.OK, KwpRawBlock(len, counter, title, data))
+                val acked = autoAckIfNot09 && title != 0x09
+                KwpFastBlockResult(
+                    outcome = KwpFastBlockOutcome.OK,
+                    block = KwpRawBlock(len, counter, title, data),
+                    autoAckSent = acked,
+                    autoAckFailed = false
+                )
             }
             2 -> {
                 onLog("ЭБУ не начал передачу блока (таймаут ожидания).")
@@ -718,6 +755,34 @@ class WifiEsp32Driver(
                 onLog("Обрыв приёма блока в середине (таймаут байта).")
                 KwpFastBlockResult(KwpFastBlockOutcome.FAILED)
             }
+            5 -> {
+                val p = res.payload
+                if (p.isEmpty()) return@withContext KwpFastBlockResult(KwpFastBlockOutcome.FAILED)
+                val bLen = p[0].toInt() and 0xFF
+                if (bLen < 3 || p.size < 1 + bLen + 4) {
+                    onLog("Сбой локального ACK 0x09 на ESP32.")
+                    return@withContext KwpFastBlockResult(KwpFastBlockOutcome.FAILED)
+                }
+                val cnt = p[2].toInt() and 0xFF
+                val title = p[3].toInt() and 0xFF
+                val data = if (bLen > 3) p.copyOfRange(4, 1 + bLen) else ByteArray(0)
+                val off = 1 + bLen
+                val sendErr = p[off].toInt() and 0xFF
+                val sentB = p[off + 1]
+                val gotEcho = p[off + 2]
+                val rxCapLen = p[off + 3].toInt() and 0xFF
+                val rxCap = if (rxCapLen > 0 && p.size >= off + 4 + rxCapLen) {
+                    p.copyOfRange(off + 4, off + 4 + rxCapLen)
+                } else ByteArray(0)
+                val detail = formatSendErrorDetail(sendErr, byteArrayOf(sentB, gotEcho) + rxCap)
+                onLog("Сбой локального ACK 0x09 (W3=8мс, $detail).")
+                KwpFastBlockResult(
+                    outcome = KwpFastBlockOutcome.OK,
+                    block = KwpRawBlock(bLen, cnt, title, data),
+                    autoAckSent = false,
+                    autoAckFailed = true
+                )
+            }
             else -> KwpFastBlockResult(KwpFastBlockOutcome.FAILED)
         }
     }
@@ -730,7 +795,7 @@ class WifiEsp32Driver(
     ): Boolean? = withContext(Dispatchers.IO) {
         if (!isOpen) return@withContext false
         val totalLen = (3 + payload.size).coerceAtMost(64)
-        val deferred = CompletableDeferred<Pair<Boolean, Int>>()
+        val deferred = CompletableDeferred<EspSendRsp>()
         pendingKwpSendResult = deferred
 
         val frame = ByteArray(3 + totalLen)
@@ -752,8 +817,13 @@ class WifiEsp32Driver(
         val res = withTimeoutOrNull(3500L) { deferred.await() }
         pendingKwpSendResult = null
 
-        if (res == null || !res.first) {
-            onLog("Сбой передачи блока на ESP32 (код \${res?.second ?: -1}).")
+        if (res == null) {
+            onLog("Таймаут TCP при передаче блока на ESP32.")
+            return@withContext false
+        }
+        if (!res.ok) {
+            val detail = formatSendErrorDetail(res.errCode, res.extra)
+            onLog("Сбой передачи блока на ESP32 ($detail).")
             return@withContext false
         }
         true
@@ -1626,7 +1696,26 @@ class Kw1281Protocol(private val driver: KLineTransport) {
     private suspend fun readIdentificationBlocks(onLog: (String) -> Unit): Boolean {
         var blocksRead = 0
         while (blocksRead < 10) {
-            val block = receiveBlockInternal(2000) ?: break
+            val fastRes = driver.receiveKwpBlockFast(2000, autoAckIfNot09 = true) { msg ->
+                onLog(msg)
+            }
+            val block: KwBlock
+            var alreadyAcked = false
+            var autoAckFailed = false
+
+            when (fastRes.outcome) {
+                KwpFastBlockOutcome.OK -> {
+                    val rb = fastRes.block ?: break
+                    blockCounter = rb.counter
+                    block = KwBlock(rb.len, rb.counter, rb.title, rb.data)
+                    alreadyAcked = fastRes.autoAckSent
+                    autoAckFailed = fastRes.autoAckFailed
+                }
+                KwpFastBlockOutcome.FAILED -> break
+                KwpFastBlockOutcome.NOT_SUPPORTED -> {
+                    block = receiveBlockInternal(2000) ?: break
+                }
+            }
             blocksRead++
 
             if (block.title == 0xF6 || block.title == 0x00) {
@@ -1637,12 +1726,16 @@ class Kw1281Protocol(private val driver: KLineTransport) {
                     3 -> { ecuExtra = text; onLog("Кодировка: $text") }
                     else -> if (text.isNotEmpty()) onLog("Инфо: $text")
                 }
-                if (!sendBlockInternal(0x09)) return false
+                if (autoAckFailed) return false
+                if (!alreadyAcked && !sendBlockInternal(0x09)) return false
             } else if (block.title == 0x09) {
                 // Конец паспорта, очередь тестера
                 return true
             } else {
-                if (!sendBlockInternal(0x09)) return false
+                val hex = block.data.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
+                onLog("Блок #$blocksRead (title=0x%02X, len=\${block.length}, cnt=0x%02X): [$hex]".format(block.title, block.counter))
+                if (autoAckFailed) return false
+                if (!alreadyAcked && !sendBlockInternal(0x09)) return false
             }
         }
         return ecuPartNumber.isNotEmpty()
@@ -1678,7 +1771,7 @@ class Kw1281Protocol(private val driver: KLineTransport) {
     }
 
     private suspend fun receiveBlockInternal(timeoutMs: Int = 1500): KwBlock? {
-        val fastRes = driver.receiveKwpBlockFast(timeoutMs) { msg ->
+        val fastRes = driver.receiveKwpBlockFast(timeoutMs, autoAckIfNot09 = false) { msg ->
             sessionLogger?.invoke(msg)
         }
         when (fastRes.outcome) {
@@ -6757,6 +6850,7 @@ static volatile uint16_t rxTail = 0;
 static portMUX_TYPE rxMux = portMUX_INITIALIZER_UNLOCKED;
 static int pushedBackByte = -1;
 static volatile bool kwpBlockSessionActive = false;
+static uint32_t lastRxBlockEndMs = 0;
 
 static void pushRxBytes(const uint8_t* data, size_t len) {
   if (len == 0) return;
@@ -7375,7 +7469,81 @@ static void handleKwpConnect(uint8_t addr, uint16_t baud) {
   tcpClient.flush();
 }
 
-static void handleKwpRecvBlock(uint16_t timeoutMs) {
+static uint8_t executeKwpSendBlockOnBus(
+    const uint8_t* packet,
+    uint8_t totalLen,
+    uint32_t w3WaitMs,
+    uint8_t* outSentByte,
+    uint8_t* outGotEcho,
+    uint8_t* outRxCapture,
+    uint8_t* outRxCaptureLen) {
+  *outSentByte = 0;
+  *outGotEcho = 0;
+  *outRxCaptureLen = 0;
+
+  if (!usbDeviceReady || totalLen < 3 || totalLen > 64) {
+    return 1;
+  }
+
+  if (w3WaitMs > 0) delay(w3WaitMs);
+
+  for (uint8_t idx = 0; idx < totalLen; idx++) {
+    uint8_t b = packet[idx];
+    uint8_t expectedComp = (uint8_t)(b ^ 0xFF);
+    bool byteAcked = false;
+    uint8_t lastEcho = 0;
+    uint8_t cap[8];
+    uint8_t capLen = 0;
+
+    for (int attempt = 0; attempt < 4; attempt++) {
+      if (!kklWriteBytes(&b, 1)) break;
+
+      uint32_t start = millis();
+      bool gotEcho = false;
+      capLen = 0;
+      while ((millis() - start) < 280) {
+        int32_t rem = 280 - (int32_t)(millis() - start);
+        if (rem <= 0) break;
+        int rx = nextRxByteBlocking((uint32_t)rem);
+        if (rx < 0) break;
+        if (!gotEcho && rx == (int)b) {
+          gotEcho = true;
+          continue;
+        }
+        if (rx == (int)expectedComp) {
+          byteAcked = true;
+          break;
+        }
+        if (capLen < sizeof(cap)) {
+          cap[capLen++] = (uint8_t)rx;
+        }
+      }
+      lastEcho = gotEcho ? 1 : 0;
+      if (byteAcked) {
+        delay(2);
+        break;
+      }
+      delay(4);
+    }
+
+    if (!byteAcked) {
+      *outSentByte = b;
+      *outGotEcho = lastEcho;
+      *outRxCaptureLen = capLen;
+      if (capLen > 0) memcpy(outRxCapture, cap, capLen);
+      return (uint8_t)(idx + 10);
+    }
+  }
+
+  uint8_t endB = 0x03;
+  if (kklWriteBytes(&endB, 1)) {
+    eatTxEcho(0x03, 60);
+  }
+  delay(5);
+  return 0;
+}
+
+static void handleKwpRecvBlock(uint16_t timeoutMs, uint8_t flags) {
   kwpBlockSessionActive = true;
   int len = nextRxByteBlocking(timeoutMs);
   if (len < 0) {
@@ -7446,7 +7614,32 @@ static void handleKwpRecvBlock(uint16_t timeoutMs) {
 
   // Конец блока 0x03 (без ACK по стандарту KWP1281)
   nextRxByteBlocking(450);
-  delay(5);
+  lastRxBlockEndMs = millis();
+
+  // Если запрошен быстрый ответ ACK (0x09) и это не завершающий блок 0x09 —
+  // отправляем [0x03, counter+1, 0x09] через 8 мс локально на ESP32 без Wi-Fi задержек!
+  if ((flags & 0x01) != 0 && title != 0x09) {
+    uint8_t ackPkt[3] = { 0x03, (uint8_t)((counter + 1) & 0xFF), 0x09 };
+    uint8_t sentB = 0, gotEcho = 0, rxCapLen = 0;
+    uint8_t rxCap[8];
+    uint8_t sendErr = executeKwpSendBlockOnBus(ackPkt, 3, 8, &sentB, &gotEcho, rxCap, &rxCapLen);
+    if (sendErr != 0) {
+      // status=5: блок принят, но локальный ACK 0x09 не прошёл
+      uint8_t totalP = (uint8_t)(1 + len + 4 + rxCapLen);
+      uint8_t hdr[4] = { PROTO_MAGIC, RSP_KWP_BLOCK, 5, totalP };
+      uint8_t meta[1] = { (uint8_t)len };
+      uint8_t errMeta[4] = { sendErr, sentB, gotEcho, rxCapLen };
+      tcpClient.write(hdr, 4);
+      tcpClient.write(meta, 1);
+      tcpClient.write(payload, (size_t)len);
+      tcpClient.write(errMeta, 4);
+      if (rxCapLen > 0) tcpClient.write(rxCap, rxCapLen);
+      tcpClient.flush();
+      return;
+    }
+  } else {
+    delay(5);
+  }
 
   uint8_t hdr[4] = { PROTO_MAGIC, RSP_KWP_BLOCK, 1, (uint8_t)len };
   tcpClient.write(hdr, 4);
@@ -7456,66 +7649,31 @@ static void handleKwpRecvBlock(uint16_t timeoutMs) {
 
 static void handleKwpSendBlock(const uint8_t* packet, uint8_t totalLen) {
   kwpBlockSessionActive = true;
-  if (!usbDeviceReady || totalLen < 3 || totalLen > 64) {
-    uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_SEND_DONE, 0, 1 };
+  uint32_t elapsed = millis() - lastRxBlockEndMs;
+  uint32_t w3Wait = (elapsed < 5) ? (5 - elapsed) : 0;
+
+  uint8_t sentB = 0, gotEcho = 0, rxCapLen = 0;
+  uint8_t rxCap[8];
+  uint8_t err = executeKwpSendBlockOnBus(packet, totalLen, w3Wait, &sentB, &gotEcho, rxCap, &rxCapLen);
+
+  if (err == 0) {
+    uint8_t rsp[5] = { PROTO_MAGIC, RSP_KWP_SEND_DONE, 1, 0, 0 };
     tcpClient.write(rsp, sizeof(rsp));
     tcpClient.flush();
-    return;
+  } else {
+    uint8_t extraLen = (uint8_t)(2 + rxCapLen);
+    uint8_t rsp[5 + 10];
+    rsp[0] = PROTO_MAGIC;
+    rsp[1] = RSP_KWP_SEND_DONE;
+    rsp[2] = 0;
+    rsp[3] = err;
+    rsp[4] = extraLen;
+    rsp[5] = sentB;
+    rsp[6] = gotEcho;
+    if (rxCapLen > 0) memcpy(&rsp[7], rxCap, rxCapLen);
+    tcpClient.write(rsp, 5 + extraLen);
+    tcpClient.flush();
   }
-
-  delay(5); // W3 межблочная пауза
-
-  for (uint8_t idx = 0; idx < totalLen; idx++) {
-    uint8_t b = packet[idx];
-    uint8_t expectedComp = (uint8_t)(b ^ 0xFF);
-    bool byteAcked = false;
-
-    for (int attempt = 0; attempt < 4; attempt++) {
-      if (!kklWriteBytes(&b, 1)) break;
-
-      uint32_t start = millis();
-      bool gotEcho = false;
-      while ((millis() - start) < 280) {
-        int32_t rem = 280 - (int32_t)(millis() - start);
-        if (rem <= 0) break;
-        int rx = nextRxByteBlocking((uint32_t)rem);
-        if (rx < 0) break;
-        if (!gotEcho && rx == (int)b) {
-          gotEcho = true;
-          continue;
-        }
-        if (rx == (int)expectedComp) {
-          byteAcked = true;
-          break;
-        }
-        if (rx == (int)b) {
-          continue;
-        }
-      }
-      if (byteAcked) {
-        delay(2);
-        break;
-      }
-      delay(4);
-    }
-
-    if (!byteAcked) {
-      uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_SEND_DONE, 0, (uint8_t)(idx + 10) };
-      tcpClient.write(rsp, sizeof(rsp));
-      tcpClient.flush();
-      return;
-    }
-  }
-
-  uint8_t endB = 0x03;
-  if (kklWriteBytes(&endB, 1)) {
-    eatTxEcho(0x03, 60);
-  }
-  delay(5);
-
-  uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_SEND_DONE, 1, 0 };
-  tcpClient.write(rsp, sizeof(rsp));
-  tcpClient.flush();
 }
 
 static void forwardUsbRxToTcp() {
@@ -7609,9 +7767,10 @@ static void handleIncomingTcpCommands() {
       case CMD_KWP_RECV_BLOCK: {
         int tHi = readTcpByteBlocking();
         int tLo = readTcpByteBlocking();
-        if (tHi < 0 || tLo < 0) break;
+        int flags = readTcpByteBlocking();
+        if (tHi < 0 || tLo < 0 || flags < 0) break;
         uint16_t timeoutMs = ((uint16_t)(tHi & 0xFF) << 8) | (uint16_t)(tLo & 0xFF);
-        handleKwpRecvBlock(timeoutMs);
+        handleKwpRecvBlock(timeoutMs, (uint8_t)flags);
         break;
       }
 
