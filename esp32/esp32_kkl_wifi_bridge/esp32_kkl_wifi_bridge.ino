@@ -50,6 +50,8 @@ static const char* STA_PASS = "YOUR_ROUTER_PASS";
 #define CMD_KWP_CONNECT    0x05
 #define CMD_KWP_RECV_BLOCK 0x06
 #define CMD_KWP_SEND_BLOCK 0x07
+#define CMD_KWP_CONNECT_ID 0x08
+#define CMD_KWP_XFER       0x09
 
 #define RSP_5BAUD_DONE     0x81
 #define RSP_RX_DATA        0x82
@@ -57,6 +59,8 @@ static const char* STA_PASS = "YOUR_ROUTER_PASS";
 #define RSP_KWP_CONNECT    0x85
 #define RSP_KWP_BLOCK      0x86
 #define RSP_KWP_SEND_DONE  0x87
+#define RSP_KWP_CONNECT_ID 0x88
+#define RSP_KWP_XFER       0x89
 
 enum KklChipType {
   CHIP_NONE = 0,
@@ -629,7 +633,7 @@ static bool eatTxEcho(uint8_t sentByte, uint32_t timeoutMs) {
 
 static void sendKwpAckByte(uint8_t rxByte) {
   uint8_t comp = (uint8_t)(rxByte ^ 0xFF);
-  delay(1);
+  delay(2);
   if (kklWriteBytes(&comp, 1)) {
     eatTxEcho(comp, 60);
   }
@@ -792,78 +796,120 @@ static uint8_t executeKwpSendBlockOnBus(
   return 0;
 }
 
-static void handleKwpRecvBlock(uint16_t timeoutMs, uint8_t flags) {
-  kwpBlockSessionActive = true;
+static uint8_t recvSingleBlockOnBus(
+    uint16_t timeoutMs,
+    uint8_t* outPayload,
+    uint8_t* outLen,
+    uint8_t* outExtra,
+    uint8_t* outExtraLen) {
+  *outLen = 0;
+  *outExtraLen = 0;
+
   int len = nextRxByteBlocking(timeoutMs);
   if (len < 0) {
-    uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_BLOCK, 2, 0 }; // timeout waiting start
-    tcpClient.write(rsp, sizeof(rsp));
-    tcpClient.flush();
-    return;
+    return 2; // timeout waiting block start
   }
 
   if (len < 3 || len > 60) {
-    uint8_t raw[12];
-    uint8_t cnt = 0;
-    raw[cnt++] = (uint8_t)len;
+    outExtra[0] = (uint8_t)len;
+    uint8_t cnt = 1;
     uint32_t drainStart = millis();
-    while (cnt < sizeof(raw) && (millis() - drainStart) < 80) {
+    while (cnt < 12 && (millis() - drainStart) < 80) {
       int extra = nextRxByteBlocking(25);
       if (extra < 0) break;
-      raw[cnt++] = (uint8_t)extra;
+      outExtra[cnt++] = (uint8_t)extra;
     }
-    uint8_t rsp[4 + 12];
-    rsp[0] = PROTO_MAGIC;
-    rsp[1] = RSP_KWP_BLOCK;
-    rsp[2] = 3; // unexpected length / sync retry
-    rsp[3] = cnt;
-    memcpy(&rsp[4], raw, cnt);
-    tcpClient.write(rsp, 4 + cnt);
-    tcpClient.flush();
-    return;
+    *outExtraLen = cnt;
+    return 3; // unexpected length / sync error
   }
 
   sendKwpAckByte((uint8_t)len);
 
   int counter = nextRxByteBlocking(500);
   if (counter < 0) {
-    uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_BLOCK, 4, 0 };
-    tcpClient.write(rsp, sizeof(rsp));
-    tcpClient.flush();
-    return;
+    return 4;
   }
   sendKwpAckByte((uint8_t)counter);
 
   int title = nextRxByteBlocking(500);
   if (title < 0) {
-    uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_BLOCK, 4, 0 };
-    tcpClient.write(rsp, sizeof(rsp));
-    tcpClient.flush();
-    return;
+    return 4;
   }
   sendKwpAckByte((uint8_t)title);
 
   int dataLen = len - 3;
-  uint8_t payload[64];
-  payload[0] = (uint8_t)len;
-  payload[1] = (uint8_t)counter;
-  payload[2] = (uint8_t)title;
+  outPayload[0] = (uint8_t)len;
+  outPayload[1] = (uint8_t)counter;
+  outPayload[2] = (uint8_t)title;
 
   for (int i = 0; i < dataLen; i++) {
     int d = nextRxByteBlocking(500);
     if (d < 0) {
-      uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_BLOCK, 4, 0 };
-      tcpClient.write(rsp, sizeof(rsp));
-      tcpClient.flush();
-      return;
+      *outLen = (uint8_t)(3 + i);
+      return 4;
     }
-    payload[3 + i] = (uint8_t)d;
+    outPayload[3 + i] = (uint8_t)d;
     sendKwpAckByte((uint8_t)d);
   }
+  *outLen = (uint8_t)len;
 
   // Конец блока 0x03 (без ACK по стандарту KWP1281)
-  nextRxByteBlocking(450);
+  int endByte = nextRxByteBlocking(450);
+  if (endByte < 0) {
+    return 4;
+  }
   lastRxBlockEndMs = millis();
+  if (endByte != 0x03) {
+    outExtra[0] = (uint8_t)endByte;
+    *outExtraLen = 1;
+    return 6; // unexpected end marker
+  }
+
+  return 0;
+}
+
+static void handleKwpRecvBlock(uint16_t timeoutMs, uint8_t flags) {
+  kwpBlockSessionActive = true;
+  uint8_t payload[64];
+  uint8_t len = 0;
+  uint8_t extra[16];
+  uint8_t extraLen = 0;
+  uint8_t rxErr = recvSingleBlockOnBus(timeoutMs, payload, &len, extra, &extraLen);
+
+  if (rxErr == 2 || rxErr == 4) {
+    uint8_t rsp[4] = { PROTO_MAGIC, RSP_KWP_BLOCK, rxErr, 0 };
+    tcpClient.write(rsp, sizeof(rsp));
+    tcpClient.flush();
+    return;
+  }
+  if (rxErr == 3) {
+    uint8_t rsp[4 + 16];
+    rsp[0] = PROTO_MAGIC;
+    rsp[1] = RSP_KWP_BLOCK;
+    rsp[2] = 3;
+    rsp[3] = extraLen;
+    if (extraLen > 0) memcpy(&rsp[4], extra, extraLen);
+    tcpClient.write(rsp, 4 + extraLen);
+    tcpClient.flush();
+    return;
+  }
+  if (rxErr == 6) {
+    // status=5/6: блок прочитан, но вместо 0x03 пришёл другой байт
+    uint8_t totalP = (uint8_t)(1 + len + 4 + extraLen);
+    uint8_t hdr[4] = { PROTO_MAGIC, RSP_KWP_BLOCK, 5, totalP };
+    uint8_t meta[1] = { len };
+    uint8_t errMeta[4] = { 6, (extraLen > 0 ? extra[0] : (uint8_t)0), 0, extraLen };
+    tcpClient.write(hdr, 4);
+    tcpClient.write(meta, 1);
+    tcpClient.write(payload, (size_t)len);
+    tcpClient.write(errMeta, 4);
+    if (extraLen > 0) tcpClient.write(extra, extraLen);
+    tcpClient.flush();
+    return;
+  }
+
+  uint8_t counter = payload[1];
+  uint8_t title = payload[2];
 
   // Если запрошен быстрый ответ ACK (0x09) и это не завершающий блок 0x09 —
   // отправляем [0x03, counter+1, 0x09] через 8 мс локально на ESP32 без Wi-Fi задержек!
@@ -876,7 +922,7 @@ static void handleKwpRecvBlock(uint16_t timeoutMs, uint8_t flags) {
       // status=5: блок принят, но локальный ACK 0x09 не прошёл
       uint8_t totalP = (uint8_t)(1 + len + 4 + rxCapLen);
       uint8_t hdr[4] = { PROTO_MAGIC, RSP_KWP_BLOCK, 5, totalP };
-      uint8_t meta[1] = { (uint8_t)len };
+      uint8_t meta[1] = { len };
       uint8_t errMeta[4] = { sendErr, sentB, gotEcho, rxCapLen };
       tcpClient.write(hdr, 4);
       tcpClient.write(meta, 1);
@@ -890,7 +936,7 @@ static void handleKwpRecvBlock(uint16_t timeoutMs, uint8_t flags) {
     delay(5);
   }
 
-  uint8_t hdr[4] = { PROTO_MAGIC, RSP_KWP_BLOCK, 1, (uint8_t)len };
+  uint8_t hdr[4] = { PROTO_MAGIC, RSP_KWP_BLOCK, 1, len };
   tcpClient.write(hdr, 4);
   tcpClient.write(payload, (size_t)len);
   tcpClient.flush();
@@ -923,6 +969,254 @@ static void handleKwpSendBlock(const uint8_t* packet, uint8_t totalLen) {
     tcpClient.write(rsp, 5 + extraLen);
     tcpClient.flush();
   }
+}
+
+static void sendKwpConnectIdResponse(
+    uint8_t status,
+    uint8_t codeOrEcho,
+    uint8_t kb1,
+    uint8_t kb2,
+    uint8_t blockFailStage,
+    uint8_t numBlocks,
+    const uint8_t* blocksBuf,
+    size_t blocksPos,
+    const uint8_t* extra,
+    uint8_t extraLen) {
+  uint8_t hdr[8] = {
+    PROTO_MAGIC,
+    RSP_KWP_CONNECT_ID,
+    status,
+    codeOrEcho,
+    kb1,
+    kb2,
+    blockFailStage,
+    numBlocks
+  };
+  tcpClient.write(hdr, sizeof(hdr));
+  if (blocksPos > 0) {
+    tcpClient.write(blocksBuf, blocksPos);
+  }
+  tcpClient.write(&extraLen, 1);
+  if (extraLen > 0) {
+    tcpClient.write(extra, extraLen);
+  }
+  tcpClient.flush();
+}
+
+static void handleKwpConnectAndId(uint8_t addr, uint16_t baud) {
+  kwpBlockSessionActive = true;
+  if (!usbDeviceReady) {
+    sendKwpConnectIdResponse(0, 1, 0, 0, 0, 0, nullptr, 0, nullptr, 0);
+    return;
+  }
+
+  if (!execute5BaudInit(addr, baud)) {
+    sendKwpConnectIdResponse(0, 2, 0, 0, 0, 0, nullptr, 0, nullptr, 0);
+    return;
+  }
+
+  uint8_t unexp[12];
+  uint8_t unexpCount = 0;
+  bool syncFound = false;
+  uint32_t syncStart = millis();
+
+  while (millis() - syncStart < 3200) {
+    int32_t rem = 3200 - (int32_t)(millis() - syncStart);
+    if (rem <= 0) break;
+    int b = nextRxByteBlocking((uint32_t)(rem < 200 ? rem : 200));
+    if (b == 0x55) {
+      syncFound = true;
+      break;
+    } else if (b >= 0 && unexpCount < sizeof(unexp)) {
+      unexp[unexpCount++] = (uint8_t)b;
+    }
+  }
+
+  if (!syncFound) {
+    sendKwpConnectIdResponse(0, 3, 0, 0, 0, 0, nullptr, 0, unexp, unexpCount);
+    return;
+  }
+
+  int kb1 = nextRxByteBlocking(1000);
+  if (kb1 < 0) {
+    sendKwpConnectIdResponse(0, 4, 0, 0, 0, 0, nullptr, 0, nullptr, 0);
+    return;
+  }
+
+  int kb2 = nextRxByteBlocking(1000);
+  if (kb2 < 0) {
+    sendKwpConnectIdResponse(0, 5, (uint8_t)kb1, 0, 0, 0, nullptr, 0, nullptr, 0);
+    return;
+  }
+
+  // Выдерживаем W4 = 30 мс на ESP32 и сразу без Wi-Fi задержек читаем все блоки ID до 0x09!
+  delay(30);
+  uint8_t compKb2 = (uint8_t)(kb2 ^ 0xFF);
+  bool wrote = kklWriteBytes(&compKb2, 1);
+  bool gotEcho = wrote ? eatTxEcho(compKb2, 80) : false;
+
+  uint8_t blocksBuf[512];
+  size_t blocksPos = 0;
+  uint8_t numBlocks = 0;
+  uint8_t blockFailStage = 0;
+  uint8_t errExtra[20];
+  uint8_t errExtraLen = 0;
+  bool idDone = false;
+
+  for (int bIdx = 0; bIdx < 10; bIdx++) {
+    uint8_t blkPayload[64];
+    uint8_t blkLen = 0;
+    uint8_t rxExtra[16];
+    uint8_t rxExtraLen = 0;
+    uint8_t rxErr = recvSingleBlockOnBus(bIdx == 0 ? 1800 : 1500, blkPayload, &blkLen, rxExtra, &rxExtraLen);
+
+    if ((rxErr == 0 || rxErr == 6) && blkLen >= 3 && (blocksPos + 1 + blkLen <= sizeof(blocksBuf))) {
+      blocksBuf[blocksPos++] = blkLen;
+      memcpy(&blocksBuf[blocksPos], blkPayload, blkLen);
+      blocksPos += blkLen;
+      numBlocks++;
+    }
+
+    if (rxErr != 0) {
+      blockFailStage = rxErr;
+      errExtraLen = rxExtraLen;
+      if (rxExtraLen > 0) memcpy(errExtra, rxExtra, rxExtraLen);
+      break;
+    }
+
+    uint8_t cnt = blkPayload[1];
+    uint8_t title = blkPayload[2];
+    if (title == 0x09) {
+      idDone = true;
+      break;
+    }
+
+    uint8_t ackPkt[3] = { 0x03, (uint8_t)((cnt + 1) & 0xFF), 0x09 };
+    uint8_t sentB = 0, gotAckEcho = 0, rxCapLen = 0;
+    uint8_t rxCap[8];
+    uint8_t sendErr = executeKwpSendBlockOnBus(ackPkt, 3, 8, &sentB, &gotAckEcho, rxCap, &rxCapLen);
+    if (sendErr != 0) {
+      blockFailStage = 5;
+      errExtra[0] = sendErr;
+      errExtra[1] = sentB;
+      errExtra[2] = gotAckEcho;
+      if (rxCapLen > 0) memcpy(&errExtra[3], rxCap, rxCapLen);
+      errExtraLen = (uint8_t)(3 + rxCapLen);
+      break;
+    }
+  }
+
+  if (!idDone && blockFailStage == 0) {
+    blockFailStage = 7;
+  }
+
+  sendKwpConnectIdResponse(
+    idDone ? 1 : 6,
+    (uint8_t)(gotEcho ? 1 : 0),
+    (uint8_t)kb1,
+    (uint8_t)kb2,
+    blockFailStage,
+    numBlocks,
+    blocksBuf,
+    blocksPos,
+    errExtra,
+    errExtraLen
+  );
+}
+
+static void handleKwpXfer(uint8_t modeFlags, uint16_t timeoutMs, const uint8_t* packet, uint8_t totalLen) {
+  kwpBlockSessionActive = true;
+  uint32_t elapsed = millis() - lastRxBlockEndMs;
+  uint32_t w3Wait = (elapsed < 5) ? (5 - elapsed) : 0;
+
+  uint8_t sentB = 0, gotEcho = 0, rxCapLen = 0;
+  uint8_t rxCap[8];
+  uint8_t sendErr = executeKwpSendBlockOnBus(packet, totalLen, w3Wait, &sentB, &gotEcho, rxCap, &rxCapLen);
+
+  uint8_t blocksBuf[600];
+  size_t blocksPos = 0;
+  uint8_t numBlocks = 0;
+  uint8_t failStage = 0;
+  uint8_t failCode = 0;
+  uint8_t extra[20];
+  uint8_t extraLen = 0;
+
+  if (sendErr != 0) {
+    failStage = 1;
+    failCode = sendErr;
+    extra[0] = sentB;
+    extra[1] = gotEcho;
+    if (rxCapLen > 0) memcpy(&extra[2], rxCap, rxCapLen);
+    extraLen = (uint8_t)(2 + rxCapLen);
+  } else if ((modeFlags & 0x03) != 0) {
+    bool readUntilEnd = (modeFlags & 0x02) != 0;
+    int maxBlks = readUntilEnd ? 12 : 1;
+
+    for (int i = 0; i < maxBlks; i++) {
+      uint8_t blkPayload[64];
+      uint8_t blkLen = 0;
+      uint8_t rxExtra[16];
+      uint8_t rxExtraLen = 0;
+      uint8_t rxErr = recvSingleBlockOnBus(i == 0 ? timeoutMs : 1500, blkPayload, &blkLen, rxExtra, &rxExtraLen);
+
+      if ((rxErr == 0 || rxErr == 6) && blkLen >= 3 && (blocksPos + 1 + blkLen <= sizeof(blocksBuf))) {
+        blocksBuf[blocksPos++] = blkLen;
+        memcpy(&blocksBuf[blocksPos], blkPayload, blkLen);
+        blocksPos += blkLen;
+        numBlocks++;
+      }
+
+      if (rxErr != 0) {
+        failStage = 2;
+        failCode = rxErr;
+        if (rxExtraLen > 0) memcpy(extra, rxExtra, rxExtraLen);
+        extraLen = rxExtraLen;
+        break;
+      }
+
+      if (!readUntilEnd) {
+        break;
+      }
+
+      uint8_t cnt = blkPayload[1];
+      uint8_t title = blkPayload[2];
+      if (title == 0x09 || title == 0x0A) {
+        break;
+      }
+
+      uint8_t ackPkt[3] = { 0x03, (uint8_t)((cnt + 1) & 0xFF), 0x09 };
+      uint8_t ackSentB = 0, ackEcho = 0, ackCapLen = 0;
+      uint8_t ackCap[8];
+      uint8_t ackErr = executeKwpSendBlockOnBus(ackPkt, 3, 8, &ackSentB, &ackEcho, ackCap, &ackCapLen);
+      if (ackErr != 0) {
+        failStage = 3;
+        failCode = ackErr;
+        extra[0] = ackSentB;
+        extra[1] = ackEcho;
+        if (ackCapLen > 0) memcpy(&extra[2], ackCap, ackCapLen);
+        extraLen = (uint8_t)(2 + ackCapLen);
+        break;
+      }
+    }
+  }
+
+  uint8_t hdr[6] = {
+    PROTO_MAGIC,
+    RSP_KWP_XFER,
+    (uint8_t)(failStage == 0 ? 1 : 0),
+    failStage,
+    failCode,
+    numBlocks
+  };
+  tcpClient.write(hdr, sizeof(hdr));
+  if (blocksPos > 0) {
+    tcpClient.write(blocksBuf, blocksPos);
+  }
+  tcpClient.write(&extraLen, 1);
+  if (extraLen > 0) {
+    tcpClient.write(extra, extraLen);
+  }
+  tcpClient.flush();
 }
 
 static void forwardUsbRxToTcp() {
@@ -1035,6 +1329,36 @@ static void handleIncomingTcpCommands() {
         }
         if (complete) {
           handleKwpSendBlock(pkt, (uint8_t)totalLen);
+        }
+        break;
+      }
+
+      case CMD_KWP_CONNECT_ID: {
+        int addr = readTcpByteBlocking();
+        int bHi = readTcpByteBlocking();
+        int bLo = readTcpByteBlocking();
+        if (addr < 0 || bHi < 0 || bLo < 0) break;
+        uint16_t baud = ((uint16_t)(bHi & 0xFF) << 8) | (uint16_t)(bLo & 0xFF);
+        handleKwpConnectAndId((uint8_t)addr, baud);
+        break;
+      }
+
+      case CMD_KWP_XFER: {
+        int modeFlags = readTcpByteBlocking();
+        int tHi = readTcpByteBlocking();
+        int tLo = readTcpByteBlocking();
+        int totalLen = readTcpByteBlocking();
+        if (modeFlags < 0 || tHi < 0 || tLo < 0 || totalLen < 3 || totalLen > 64) break;
+        uint8_t pkt[64];
+        bool complete = true;
+        for (int i = 0; i < totalLen; i++) {
+          int b = readTcpByteBlocking();
+          if (b < 0) { complete = false; break; }
+          pkt[i] = (uint8_t)b;
+        }
+        if (complete) {
+          uint16_t timeoutMs = ((uint16_t)(tHi & 0xFF) << 8) | (uint16_t)(tLo & 0xFF);
+          handleKwpXfer((uint8_t)modeFlags, timeoutMs, pkt, (uint8_t)totalLen);
         }
         break;
       }

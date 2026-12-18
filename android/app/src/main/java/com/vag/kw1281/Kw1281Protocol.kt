@@ -307,6 +307,28 @@ class Kw1281Protocol(private val driver: KLineTransport) {
     }
 
     private suspend fun tryConnectSpeed(targetAddr: Int, targetBaud: Int, onLog: (String) -> Unit): Boolean {
+        val fullInit = driver.connect5BaudAndReadIdFast(targetAddr, targetBaud, onLog)
+        if (fullInit != null) {
+            var blocksRead = 0
+            for (rb in fullInit.blocks) {
+                blocksRead++
+                blockCounter = rb.counter
+                if (rb.title == 0xF6 || rb.title == 0x00) {
+                    val text = String(rb.data, Charsets.US_ASCII).trim()
+                    when (blocksRead) {
+                        1 -> { ecuPartNumber = text; onLog("Номер: $text") }
+                        2 -> { ecuComponent = text; onLog("Компонент: $text") }
+                        3 -> { ecuExtra = text; onLog("Кодировка: $text") }
+                        else -> if (text.isNotEmpty()) onLog("Инфо: $text")
+                    }
+                } else if (rb.title != 0x09) {
+                    val hex = rb.data.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
+                    onLog("Блок #$blocksRead (title=0x%02X, len=${rb.len}, cnt=0x%02X): [$hex]".format(rb.title, rb.counter))
+                }
+            }
+            return fullInit.success
+        }
+
         val fastInit = driver.connect5BaudWithHandshake(targetAddr, targetBaud, onLog)
         if (fastInit != null) {
             if (!fastInit.success) return false
@@ -486,19 +508,84 @@ class Kw1281Protocol(private val driver: KLineTransport) {
         driver.writeRawByte(comp, 200)
     }
 
+    private suspend fun sendAndReceiveSingleInternal(
+        title: Int,
+        payload: ByteArray = ByteArray(0),
+        timeoutMs: Int = 2000
+    ): KwBlock? {
+        val nextCounter = (blockCounter + 1) and 0xFF
+        val fastXfer = driver.exchangeKwpBlocksFast(
+            counter = nextCounter,
+            title = title,
+            payload = payload,
+            readUntilEndOfTurn = false,
+            replyTimeoutMs = timeoutMs
+        ) { msg ->
+            sessionLogger?.invoke(msg)
+        }
+        if (fastXfer != null) {
+            blockCounter = nextCounter
+            if (!fastXfer.ok || fastXfer.blocks.isEmpty()) return null
+            val rb = fastXfer.blocks.last()
+            blockCounter = rb.counter
+            return KwBlock(rb.len, rb.counter, rb.title, rb.data)
+        }
+
+        if (!sendBlockInternal(title, payload)) return null
+        return receiveBlockInternal(timeoutMs)
+    }
+
+    private suspend fun sendAndReceiveUntilEndInternal(
+        title: Int,
+        payload: ByteArray = ByteArray(0),
+        timeoutMs: Int = 2000
+    ): List<KwBlock>? {
+        val nextCounter = (blockCounter + 1) and 0xFF
+        val fastXfer = driver.exchangeKwpBlocksFast(
+            counter = nextCounter,
+            title = title,
+            payload = payload,
+            readUntilEndOfTurn = true,
+            replyTimeoutMs = timeoutMs
+        ) { msg ->
+            sessionLogger?.invoke(msg)
+        }
+        if (fastXfer != null) {
+            blockCounter = nextCounter
+            if (fastXfer.blocks.isNotEmpty()) {
+                blockCounter = fastXfer.blocks.last().counter
+            }
+            if (!fastXfer.ok) return null
+            return fastXfer.blocks.map { KwBlock(it.len, it.counter, it.title, it.data) }
+        }
+
+        if (!sendBlockInternal(title, payload)) return null
+        val out = ArrayList<KwBlock>()
+        for (step in 0 until 12) {
+            val reply = receiveBlockInternal(if (step == 0) timeoutMs else 1500) ?: return null
+            out.add(reply)
+            if (reply.title == 0x09 || reply.title == 0x0A) {
+                break
+            }
+            if (!sendBlockInternal(0x09)) return null
+        }
+        return out
+    }
+
     private fun startKeepAlive() {
         stopKeepAliveInternal()
         keepAliveJob = CoroutineScope(Dispatchers.IO).launch {
+            var firstTick = true
             while (isActive && isSessionActive) {
-                delay(450)
+                delay(if (firstTick) 120L else 180L)
+                firstTick = false
                 if (!isSessionActive) break
                 if (isKeepAlivePaused) continue
                 try {
                     busMutex.withLock {
                         if (isSessionActive && !isKeepAlivePaused) {
-                            val ok = sendBlockInternal(0x09)
-                            val reply = if (ok) receiveBlockInternal(1000) else null
-                            if (ok && reply != null) {
+                            val reply = sendAndReceiveSingleInternal(0x09, ByteArray(0), 1000)
+                            if (reply != null) {
                                 consecutiveKeepAliveErrors = 0
                             } else {
                                 consecutiveKeepAliveErrors++
@@ -524,8 +611,7 @@ class Kw1281Protocol(private val driver: KLineTransport) {
         busMutex.withLock {
             try {
                 if (isSessionActive) {
-                    sendBlockInternal(0x09)
-                    receiveBlockInternal(1000)
+                    sendAndReceiveSingleInternal(0x09, ByteArray(0), 1000)
                 }
             } catch (t: Throwable) {}
         }
@@ -559,15 +645,13 @@ class Kw1281Protocol(private val driver: KLineTransport) {
         busMutex.withLock {
             try {
                 if (!isSessionActive) return@withContext faults
-                val sent = sendBlockInternal(0x07)
-                if (!sent) {
-                    onLog("Ошибка отправки команды 0x07")
+                val blocks = sendAndReceiveUntilEndInternal(0x07, ByteArray(0), 2000)
+                if (blocks == null) {
+                    onLog("Ошибка чтения ошибок (0x07)")
                     return@withContext faults
                 }
 
-                while (true) {
-                    val block = receiveBlockInternal(2000) ?: break
-
+                for (block in blocks) {
                     if (block.title == 0xFC) {
                         var idx = 0
                         while (idx + 2 < block.data.size) {
@@ -592,10 +676,7 @@ class Kw1281Protocol(private val driver: KLineTransport) {
                                 faults.add(item)
                             }
                         }
-                        // Запрашиваем следующий блок ошибок (или конец списка)
-                        if (!sendBlockInternal(0x09)) break
                     } else if (block.title == 0x09 || block.title == 0x0A) {
-                        // Конец списка ошибок — очередь тестера
                         break
                     } else {
                         break
@@ -615,21 +696,9 @@ class Kw1281Protocol(private val driver: KLineTransport) {
         busMutex.withLock {
             try {
                 if (!isSessionActive) return@withContext false
-                val sent = sendBlockInternal(0x05)
-                if (!sent) return@withContext false
-
-                var steps = 0
-                while (steps < 4) {
-                    steps++
-                    val reply = receiveBlockInternal(2000) ?: return@withContext false
-                    if (reply.title == 0xFC) {
-                        if (!sendBlockInternal(0x09)) break
-                    } else {
-                        // Получен 0x09 или 0x0A — очередь тестера
-                        return@withContext reply.title == 0x09
-                    }
-                }
-                true
+                val blocks = sendAndReceiveUntilEndInternal(0x05, ByteArray(0), 2000) ?: return@withContext false
+                val last = blocks.lastOrNull() ?: return@withContext false
+                last.title == 0x09
             } catch (t: Throwable) {
                 false
             }
@@ -652,16 +721,7 @@ class Kw1281Protocol(private val driver: KLineTransport) {
                     )
                 }
 
-                val sent = sendBlockInternal(0x04)
-                if (!sent) {
-                    return@withContext ActuatorStepResult(
-                        active = false,
-                        finished = true,
-                        text = "Ошибка обмена: ЭБУ не принял команду 0x04."
-                    )
-                }
-
-                val reply = receiveBlockInternal(2500)
+                val reply = sendAndReceiveSingleInternal(0x04, ByteArray(0), 2500)
                 if (reply == null) {
                     return@withContext ActuatorStepResult(
                         active = false,
@@ -716,8 +776,7 @@ class Kw1281Protocol(private val driver: KLineTransport) {
             try {
                 if (!isSessionActive) return@withContext false
                 for (i in 0 until 8) {
-                    if (!sendBlockInternal(0x04)) return@withContext false
-                    val reply = receiveBlockInternal(2000) ?: return@withContext false
+                    val reply = sendAndReceiveSingleInternal(0x04, ByteArray(0), 2000) ?: return@withContext false
                     if (reply.title == 0x09 || reply.title == 0x0A) {
                         return@withContext true
                     }
@@ -869,8 +928,7 @@ class Kw1281Protocol(private val driver: KLineTransport) {
                 )
                 var lastTitle = -1
                 for ((cmd, payload) in attempts) {
-                    if (!sendBlockInternal(cmd, payload)) continue
-                    val reply = receiveBlockInternal(2000) ?: continue
+                    val reply = sendAndReceiveSingleInternal(cmd, payload, 2000) ?: continue
                     lastTitle = reply.title
                     if (isMeasuringBlockTitle(reply.title)) {
                         return parseMeasuringBlock(reply.data, 0)
@@ -887,8 +945,7 @@ class Kw1281Protocol(private val driver: KLineTransport) {
             var anyReplyReceived = false
 
             for (cmd in cmdsToTry) {
-                if (!sendBlockInternal(cmd, byteArrayOf(group.toByte()))) continue
-                val reply = receiveBlockInternal(2000) ?: continue
+                val reply = sendAndReceiveSingleInternal(cmd, byteArrayOf(group.toByte()), 2000) ?: continue
                 anyReplyReceived = true
                 lastReplyTitle = reply.title
 
@@ -948,13 +1005,9 @@ class Kw1281Protocol(private val driver: KLineTransport) {
                     if (attemptIdx > 0) delay(60)
                     val cmdLabel = if (payload.isEmpty()) "0x%02X".format(cmd) else "0x%02X %02X".format(cmd, payload[0].toInt() and 0xFF)
 
-                    if (!sendBlockInternal(cmd, payload)) {
-                        attemptTrace.add("$cmdLabel→ошибка отправки")
-                        continue
-                    }
-                    val reply = receiveBlockInternal(2000)
+                    val reply = sendAndReceiveSingleInternal(cmd, payload, 2000)
                     if (reply == null) {
-                        attemptTrace.add("$cmdLabel→таймаут")
+                        attemptTrace.add("$cmdLabel→нет ответа")
                         continue
                     }
                     lastTitle = reply.title
@@ -1064,12 +1117,8 @@ class Kw1281Protocol(private val driver: KLineTransport) {
                     )
                 }
 
-                if (!sendBlockInternal(cmd, payload)) {
-                    return@withLock AdaptationResult(false, channel, value, "Ошибка передачи команды адаптации 0x%02X.".format(cmd))
-                }
-
-                val reply = receiveBlockInternal(2500)
-                    ?: return@withLock AdaptationResult(false, channel, value, "Таймаут ответа блока на команду $opName (канал %02d).".format(channel))
+                val reply = sendAndReceiveSingleInternal(cmd, payload, 2500)
+                    ?: return@withLock AdaptationResult(false, channel, value, "Нет ответа блока на команду $opName (канал %02d).".format(channel))
 
                 when (reply.title) {
                     0xE6 -> {

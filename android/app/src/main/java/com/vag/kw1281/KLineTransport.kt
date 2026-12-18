@@ -27,6 +27,19 @@ data class KwpFastBlockResult(
     val autoAckFailed: Boolean = false
 )
 
+data class KwpFullConnectResult(
+    val success: Boolean,
+    val kb1: Int = -1,
+    val kb2: Int = -1,
+    val txEchoOk: Boolean = true,
+    val blocks: List<KwpRawBlock> = emptyList()
+)
+
+data class KwpFastExchangeResult(
+    val ok: Boolean,
+    val blocks: List<KwpRawBlock> = emptyList()
+)
+
 /**
  * Общий транспортный интерфейс шины K-Line для протокола KWP1281.
  * Позволяет работать как напрямую через USB-OTG (FTDI/CH340),
@@ -47,6 +60,21 @@ interface KLineTransport {
         targetBaud: Int = 9600,
         onLog: (String) -> Unit
     ): KwpHandshakeResult? = null
+
+    suspend fun connect5BaudAndReadIdFast(
+        address: Int = 0x01,
+        targetBaud: Int = 9600,
+        onLog: (String) -> Unit
+    ): KwpFullConnectResult? = null
+
+    suspend fun exchangeKwpBlocksFast(
+        counter: Int,
+        title: Int,
+        payload: ByteArray = ByteArray(0),
+        readUntilEndOfTurn: Boolean = false,
+        replyTimeoutMs: Int = 2000,
+        onLog: (String) -> Unit = {}
+    ): KwpFastExchangeResult? = null
 
     suspend fun receiveKwpBlockFast(
         timeoutMs: Int,

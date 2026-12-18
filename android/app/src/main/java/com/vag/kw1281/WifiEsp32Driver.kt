@@ -82,6 +82,24 @@ class WifiEsp32Driver(
         val extra: ByteArray
     )
 
+    private data class EspConnectIdRsp(
+        val status: Int,
+        val codeOrEcho: Int,
+        val kb1: Int,
+        val kb2: Int,
+        val blockFailStage: Int,
+        val blocks: List<KwpRawBlock>,
+        val extra: ByteArray
+    )
+
+    private data class EspXferRsp(
+        val ok: Boolean,
+        val failStage: Int,
+        val failCode: Int,
+        val blocks: List<KwpRawBlock>,
+        val extra: ByteArray
+    )
+
     @Volatile
     private var pendingKwpConnectResult: CompletableDeferred<EspConnectRsp>? = null
 
@@ -90,6 +108,12 @@ class WifiEsp32Driver(
 
     @Volatile
     private var pendingKwpSendResult: CompletableDeferred<EspSendRsp>? = null
+
+    @Volatile
+    private var pendingKwpConnectIdResult: CompletableDeferred<EspConnectIdRsp>? = null
+
+    @Volatile
+    private var pendingKwpXferResult: CompletableDeferred<EspXferRsp>? = null
 
     override var lastError: String? = null
         private set
@@ -106,6 +130,8 @@ class WifiEsp32Driver(
         private const val CMD_KWP_CONNECT = 0x05
         private const val CMD_KWP_RECV_BLOCK = 0x06
         private const val CMD_KWP_SEND_BLOCK = 0x07
+        private const val CMD_KWP_CONNECT_ID = 0x08
+        private const val CMD_KWP_XFER = 0x09
 
         private const val RSP_5BAUD_DONE = 0x81
         private const val RSP_RX_DATA = 0x82
@@ -113,6 +139,8 @@ class WifiEsp32Driver(
         private const val RSP_KWP_CONNECT = 0x85
         private const val RSP_KWP_BLOCK = 0x86
         private const val RSP_KWP_SEND_DONE = 0x87
+        private const val RSP_KWP_CONNECT_ID = 0x88
+        private const val RSP_KWP_XFER = 0x89
     }
 
     @Suppress("DEPRECATION")
@@ -268,6 +296,98 @@ class WifiEsp32Driver(
                         }
                         pendingKwpSendResult?.complete(EspSendRsp(status == 1, errInfo, extra))
                     }
+                    RSP_KWP_CONNECT_ID -> {
+                        val status = input.read()
+                        val codeOrEcho = input.read()
+                        val kb1 = input.read()
+                        val kb2 = input.read()
+                        val blockFailStage = input.read()
+                        val numBlocks = input.read()
+                        if (status < 0 || codeOrEcho < 0 || kb1 < 0 || kb2 < 0 || blockFailStage < 0 || numBlocks < 0) break
+                        val blocks = ArrayList<KwpRawBlock>(numBlocks)
+                        for (i in 0 until numBlocks) {
+                            val bLen = input.read()
+                            if (bLen < 0) return
+                            val buf = ByteArray(bLen)
+                            var offset = 0
+                            while (offset < bLen) {
+                                val r = input.read(buf, offset, bLen - offset)
+                                if (r < 0) return
+                                offset += r
+                            }
+                            if (bLen >= 3) {
+                                val lenVal = buf[0].toInt() and 0xFF
+                                val cntVal = buf[1].toInt() and 0xFF
+                                val titleVal = buf[2].toInt() and 0xFF
+                                val data = if (bLen > 3) buf.copyOfRange(3, bLen) else ByteArray(0)
+                                blocks.add(KwpRawBlock(lenVal, cntVal, titleVal, data))
+                            }
+                        }
+                        val extraLen = input.read()
+                        if (extraLen < 0) break
+                        val extra = ByteArray(extraLen)
+                        var off = 0
+                        while (off < extraLen) {
+                            val r = input.read(extra, off, extraLen - off)
+                            if (r < 0) return
+                            off += r
+                        }
+                        pendingKwpConnectIdResult?.complete(
+                            EspConnectIdRsp(
+                                status = status,
+                                codeOrEcho = codeOrEcho,
+                                kb1 = kb1 and 0xFF,
+                                kb2 = kb2 and 0xFF,
+                                blockFailStage = blockFailStage,
+                                blocks = blocks,
+                                extra = extra
+                            )
+                        )
+                    }
+                    RSP_KWP_XFER -> {
+                        val ok = input.read()
+                        val failStage = input.read()
+                        val failCode = input.read()
+                        val numBlocks = input.read()
+                        if (ok < 0 || failStage < 0 || failCode < 0 || numBlocks < 0) break
+                        val blocks = ArrayList<KwpRawBlock>(numBlocks)
+                        for (i in 0 until numBlocks) {
+                            val bLen = input.read()
+                            if (bLen < 0) return
+                            val buf = ByteArray(bLen)
+                            var offset = 0
+                            while (offset < bLen) {
+                                val r = input.read(buf, offset, bLen - offset)
+                                if (r < 0) return
+                                offset += r
+                            }
+                            if (bLen >= 3) {
+                                val lenVal = buf[0].toInt() and 0xFF
+                                val cntVal = buf[1].toInt() and 0xFF
+                                val titleVal = buf[2].toInt() and 0xFF
+                                val data = if (bLen > 3) buf.copyOfRange(3, bLen) else ByteArray(0)
+                                blocks.add(KwpRawBlock(lenVal, cntVal, titleVal, data))
+                            }
+                        }
+                        val extraLen = input.read()
+                        if (extraLen < 0) break
+                        val extra = ByteArray(extraLen)
+                        var off = 0
+                        while (off < extraLen) {
+                            val r = input.read(extra, off, extraLen - off)
+                            if (r < 0) return
+                            off += r
+                        }
+                        pendingKwpXferResult?.complete(
+                            EspXferRsp(
+                                ok = ok == 1,
+                                failStage = failStage,
+                                failCode = failCode,
+                                blocks = blocks,
+                                extra = extra
+                            )
+                        )
+                    }
                 }
             }
         } catch (t: Throwable) {
@@ -278,6 +398,8 @@ class WifiEsp32Driver(
             pendingKwpConnectResult?.cancel()
             pendingKwpBlockResult?.cancel()
             pendingKwpSendResult?.cancel()
+            pendingKwpConnectIdResult?.cancel()
+            pendingKwpXferResult?.cancel()
             rxSignal.trySend(Unit)
         }
     }
@@ -436,6 +558,180 @@ class WifiEsp32Driver(
             extra.copyOfRange(2, extra.size).joinToString(" ") { "0x%02X".format(it.toInt() and 0xFF) }
         } else "пусто"
         return "код $errCode, TX=0x%02X, эхо=$echoTxt, RX=[$rxTxt]".format(sentB)
+    }
+
+    override suspend fun connect5BaudAndReadIdFast(
+        address: Int,
+        targetBaud: Int,
+        onLog: (String) -> Unit
+    ): KwpFullConnectResult? = withContext(Dispatchers.IO) {
+        if (!isOpen) {
+            lastError = "Wi-Fi соединение с ESP32 закрыто"
+            return@withContext KwpFullConnectResult(false)
+        }
+
+        synchronized(rxQueue) {
+            rxQueue.clear()
+        }
+
+        onLog("Wi-Fi ESP32: 5-бод + W4 + чтение ID на борту ESP32 (0x%02X -> %d бод)...".format(address, targetBaud))
+        val deferred = CompletableDeferred<EspConnectIdRsp>()
+        pendingKwpConnectIdResult = deferred
+
+        val frame = byteArrayOf(
+            MAGIC.toByte(),
+            CMD_KWP_CONNECT_ID.toByte(),
+            (address and 0xFF).toByte(),
+            ((targetBaud shr 8) and 0xFF).toByte(),
+            (targetBaud and 0xFF).toByte()
+        )
+        if (!sendFrame(frame)) {
+            pendingKwpConnectIdResult = null
+            return@withContext KwpFullConnectResult(false)
+        }
+
+        val res = withTimeoutOrNull(11000L) { deferred.await() }
+        pendingKwpConnectIdResult = null
+
+        if (res == null) {
+            lastError = "Таймаут аппаратного подключения на ESP32"
+            onLog("Таймаут ожидания ответа от ESP32 при подключении.")
+            return@withContext KwpFullConnectResult(false)
+        }
+
+        if (res.status == 0) {
+            when (res.codeOrEcho) {
+                1 -> {
+                    lastError = "USB KKL кабель не подключён к USB-OTG платы ESP32"
+                    onLog("USB KKL кабель не обнаружен на ESP32.")
+                }
+                2 -> {
+                    lastError = "Сбой 5-бодовой посылки на ESP32"
+                    onLog("Сбой формирования 5-бодовой посылки на ESP32.")
+                }
+                3 -> {
+                    val rxInfo = if (res.extra.isEmpty()) {
+                        "байтов не получено"
+                    } else {
+                        "приняты байты: " + res.extra.joinToString(" ") { "0x%02X".format(it.toInt() and 0xFF) }
+                    }
+                    onLog("Нет синхробайта 0x55 на $targetBaud бод ($rxInfo).")
+                }
+                4 -> onLog("Получен 0x55 на $targetBaud бод, но таймаут KB1.")
+                5 -> onLog("Получены 0x55 и KB1=0x%02X на $targetBaud бод, но таймаут KB2.".format(res.kb1))
+                else -> onLog("Ошибка инициализации на ESP32 (код ${res.codeOrEcho}).")
+            }
+            return@withContext KwpFullConnectResult(false)
+        }
+
+        val echoOk = res.codeOrEcho == 1
+        val echoTag = if (echoOk) "TX-эхо ~KB2 OK" else "нет TX-эхо ~KB2!"
+        onLog("Ответ ЭБУ ($targetBaud бод): 0x55 KB1=0x%02X KB2=0x%02X (W4=30мс, $echoTag)".format(res.kb1, res.kb2))
+
+        if (res.status != 1) {
+            when (res.blockFailStage) {
+                2 -> onLog("ЭБУ не начал передачу блока ID (таймаут ожидания).")
+                3 -> {
+                    val hex = res.extra.joinToString(" ") { "0x%02X".format(it.toInt() and 0xFF) }
+                    onLog("Некорректный старт блока ID от ЭБУ: $hex")
+                }
+                4 -> onLog("Обрыв приёма блока ID в середине (таймаут байта).")
+                5 -> {
+                    val detail = if (res.extra.isNotEmpty()) {
+                        formatSendErrorDetail(res.extra[0].toInt() and 0xFF, res.extra.copyOfRange(1, res.extra.size))
+                    } else "нет деталей"
+                    onLog("Сбой локального ACK 0x09 на ESP32 (W3=8мс, $detail).")
+                }
+                6 -> {
+                    val badEnd = res.extra.firstOrNull()?.let { "0x%02X".format(it.toInt() and 0xFF) } ?: "?"
+                    onLog("Сдвиг кадра ID: вместо конца блока 0x03 принят байт $badEnd.")
+                }
+                else -> onLog("Сбой цикла чтения ID блоков (этап ${res.blockFailStage}).")
+            }
+            return@withContext KwpFullConnectResult(
+                success = false,
+                kb1 = res.kb1,
+                kb2 = res.kb2,
+                txEchoOk = echoOk,
+                blocks = res.blocks
+            )
+        }
+
+        KwpFullConnectResult(
+            success = true,
+            kb1 = res.kb1,
+            kb2 = res.kb2,
+            txEchoOk = echoOk,
+            blocks = res.blocks
+        )
+    }
+
+    override suspend fun exchangeKwpBlocksFast(
+        counter: Int,
+        title: Int,
+        payload: ByteArray,
+        readUntilEndOfTurn: Boolean,
+        replyTimeoutMs: Int,
+        onLog: (String) -> Unit
+    ): KwpFastExchangeResult? = withContext(Dispatchers.IO) {
+        if (!isOpen) return@withContext KwpFastExchangeResult(false)
+
+        val modeFlags = if (readUntilEndOfTurn) 2 else 1
+        val tClamped = replyTimeoutMs.coerceIn(100, 10000)
+        val totalLen = (3 + payload.size).coerceAtMost(64)
+
+        val deferred = CompletableDeferred<EspXferRsp>()
+        pendingKwpXferResult = deferred
+
+        val frame = ByteArray(6 + totalLen)
+        frame[0] = MAGIC.toByte()
+        frame[1] = CMD_KWP_XFER.toByte()
+        frame[2] = modeFlags.toByte()
+        frame[3] = ((tClamped shr 8) and 0xFF).toByte()
+        frame[4] = (tClamped and 0xFF).toByte()
+        frame[5] = totalLen.toByte()
+        frame[6] = totalLen.toByte()
+        frame[7] = (counter and 0xFF).toByte()
+        frame[8] = (title and 0xFF).toByte()
+        if (payload.isNotEmpty()) {
+            System.arraycopy(payload, 0, frame, 9, totalLen - 3)
+        }
+
+        if (!sendFrame(frame)) {
+            pendingKwpXferResult = null
+            return@withContext KwpFastExchangeResult(false)
+        }
+
+        val waitMs = if (readUntilEndOfTurn) (tClamped + 6000L) else (tClamped + 2500L)
+        val res = withTimeoutOrNull(waitMs) { deferred.await() }
+        pendingKwpXferResult = null
+
+        if (res == null) {
+            onLog("Таймаут TCP при обмене блоками с ESP32.")
+            return@withContext KwpFastExchangeResult(false)
+        }
+
+        if (!res.ok) {
+            when (res.failStage) {
+                1 -> {
+                    val detail = formatSendErrorDetail(res.failCode, res.extra)
+                    onLog("Сбой отправки команды 0x%02X на ESP32 ($detail).".format(title))
+                }
+                2 -> {
+                    val extraTxt = if (res.extra.isNotEmpty()) {
+                        res.extra.joinToString(" ") { "0x%02X".format(it.toInt() and 0xFF) }
+                    } else ""
+                    onLog("Сбой приёма ответа от ЭБУ (код ${res.failCode}${if (extraTxt.isNotEmpty()) ", [$extraTxt]" else ""}).")
+                }
+                3 -> {
+                    val detail = formatSendErrorDetail(res.failCode, res.extra)
+                    onLog("Сбой локального ACK 0x09 в ответе ($detail).")
+                }
+            }
+            return@withContext KwpFastExchangeResult(false, res.blocks)
+        }
+
+        KwpFastExchangeResult(true, res.blocks)
     }
 
     override suspend fun receiveKwpBlockFast(
@@ -696,6 +992,10 @@ class WifiEsp32Driver(
         pendingKwpBlockResult = null
         pendingKwpSendResult?.cancel()
         pendingKwpSendResult = null
+        pendingKwpConnectIdResult?.cancel()
+        pendingKwpConnectIdResult = null
+        pendingKwpXferResult?.cancel()
+        pendingKwpXferResult = null
         try {
             readerJob?.cancel()
         } catch (_: Throwable) {}
